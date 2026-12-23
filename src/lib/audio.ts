@@ -8,7 +8,7 @@ import type {
   Track,
   TrackAnalysis,
 } from '../types';
-import { detectKeyAndBands, harmonicShift } from './key';
+import { detectKeyAndBands } from './key';
 import type { MusicalKey } from './key';
 import { stretchBuffer } from './stretch';
 
@@ -220,7 +220,7 @@ function estimateBpmFromEnergy(mono: Float32Array, sampleRate: number): number {
 // ---------------------------------------------------------------------------
 // Pro DJ mix planner
 // Professional, deterministic 2-deck phrasing:
-//  * Camelot-wheel harmonic ordering (or conservative ±2 st key lock)
+//  * Camelot-wheel harmonic ordering (no pitch/key resampling, to keep audio pristine)
 //  * One shared beat grid, bar-aligned entry points, tiny pitch-fader corrections
 //  * Short transitions only (4–16 beats) with equal-power crossfades and
 //    smooth EQ bass swaps — never stacked full-spectrum tracks
@@ -276,29 +276,6 @@ function parseCamelot(c: string): { num: number; letter: string } | null {
   return m ? { num: Number(m[1]), letter: m[2] } : null;
 }
 
-function chooseTargetKey(
-  ready: Track[],
-  mode: MixSettings['keyMode'],
-  style: MixSettings['style'],
-): MusicalKey | null {
-  if (mode !== 'lock') return null; // Camelot-compatible / off: never pitch-shift the key
-  let best: MusicalKey | null = null;
-  let bestCost = Infinity;
-  for (const candidate of ready) {
-    const k = candidate.analysis!.key;
-    let cost = 0;
-    for (const t of ready) {
-      const shift = Math.abs(harmonicShift(t.analysis!.key, k));
-      // Hard preference for keeping every deck within ±2 semitones
-      cost += Math.max(0, shift - 2) * 12 + shift * 0.5;
-    }
-    if ((style === 'club' || style === 'peak') && k.mode === 'minor') cost -= 0.8;
-    if (style === 'harmonic' && k.mode === 'major') cost -= 0.4;
-    if (cost < bestCost) { bestCost = cost; best = k; }
-  }
-  return best ? { ...best, confidence: 1 } : null;
-}
-
 function loudnessGain(buffer: AudioBuffer | undefined): number {
   if (!buffer) return 1;
   const stride = Math.max(1, Math.floor(buffer.length / 120000));
@@ -323,19 +300,20 @@ function loudnessGain(buffer: AudioBuffer | undefined): number {
  * When the library's tempos are within ~±4%, alpha stays 1 and beatmatching is
  * done purely via a subtle pitch-fader playbackRate — no time-stretch artefacts.
  */
-function createPreparedInfos(ready: Track[], settings: MixSettings): {
+function createPreparedInfos(ready: Track[]): {
   infos: PreparedInfo[];
   targetBpm: number;
   targetKey: MusicalKey | null;
   keyShifts: Record<string, number>;
   stretchAlphas: Record<string, number>;
 } {
-  const targetKey = chooseTargetKey(ready, settings.keyMode, settings.style);
-  const ALPHA_MIN = 0.92;
-  const ALPHA_MAX = 1.08;
-  const shifts = ready.map((t) =>
-    targetKey ? clamp(harmonicShift(t.analysis!.key, targetKey), -2, 2) : 0,
-  );
+  // Key transposition is intentionally not applied: WSOLA time-stretch at the
+  // required alpha produced vocoder-like artifacts and badly degraded audio.
+  // Harmonic matching is done through Camelot ordering instead (orderTracks).
+  const targetKey = null;
+  const ALPHA_MIN = 0.94;
+  const ALPHA_MAX = 1.06;
+  const shifts = ready.map(() => 0);
   const baseRate = shifts.map((s) => Math.pow(2, s / 12));
   const center = median(ready.map((t, i) => t.analysis!.bpm * baseRate[i]));
 
@@ -418,9 +396,7 @@ function orderTracks(infos: PreparedInfo[], settings: MixSettings): PreparedInfo
   const costEdge = (a: PreparedInfo, b: PreparedInfo) => {
     const harm = settings.keyMode === 'off'
       ? 0
-      : settings.keyMode === 'lock'
-        ? 0.15 * Math.abs(a.track.analysis!.brightness - b.track.analysis!.brightness)
-        : camelotDistance(a.track.analysis!.key, b.track.analysis!.key);
+      : camelotDistance(a.track.analysis!.key, b.track.analysis!.key);
     const tempo = Math.abs(a.track.analysis!.bpm - b.track.analysis!.bpm) / 7;
     const mood = Math.abs(a.track.analysis!.brightness - b.track.analysis!.brightness) * 0.45;
     return harm * 1.35 + tempo + mood;
@@ -490,7 +466,7 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
     };
   }
 
-  const { infos, targetBpm, targetKey, keyShifts, stretchAlphas } = createPreparedInfos(ready, settings);
+  const { infos, targetBpm, targetKey, keyShifts, stretchAlphas } = createPreparedInfos(ready);
   const ordered = orderTracks(infos, settings);
   const n = ordered.length;
   const P = 60 / targetBpm;
@@ -550,12 +526,9 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
     });
 
     const names = trackNames([prev.info.track.id, cur.track.id]);
-    const shift = keyShifts[cur.track.id] ?? 0;
-    const harmonicDetail = settings.keyMode === 'lock'
-      ? `${shift > 0 ? '+' : ''}${shift} st key lock`
-      : settings.keyMode === 'compatible'
-        ? `Camelot ${cur.track.analysis!.key.camelot} · harmonic mix`
-        : 'beat-matched blend';
+    const harmonicDetail = settings.keyMode === 'compatible'
+      ? `Camelot ${cur.track.analysis!.key.camelot} · harmonic mix`
+      : 'beat-matched blend';
     events.push({
       kind: 'layer-in', at: crossStart, label: `${cur.track.name} enters`,
       detail: `${crossBeatsFromSec(cross, P)}-beat EQ blend · ${harmonicDetail}`,

@@ -8,7 +8,7 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 
 - **Import anything** — drag & drop MP3, WAV, M4A, AAC, FLAC, OGG, AIFF, WMA (any format your browser can decode), from multiple files at once.
 - **Beatmap & music analysis** — for every track it extracts BPM, precise beat grid & phase, energy / low / high envelopes, intro / drop / outro points, brightness and a mood label.
-- **Harmonic, pro DJ sequencing** — tracks are ordered by Camelot-wheel harmony (or transposed to one common key within ±2 semitones) plus tempo continuity and the style's energy arc.
+- **Harmonic, pro DJ sequencing** — tracks are ordered by Camelot-wheel harmony (plus tempo continuity and the style's energy arc). Key transposition is intentionally not used, because WSOLA time-stretch artefacts badly degrade audio quality; harmony matching stays pitch-perfect.
 - **One shared beat grid** — a common target BPM is chosen; entry points snap to bar-aligned beats so every transition lines up on the grid.
 - **2-deck phrasing, never stacked decks** — each transition is a short, phrase-aligned overlap (4 / 8 / 16 beats selectable) with equal-power crossfades and a smooth EQ bass swap. At most 2 decks are ever audible at once, and only for seconds, so no track is randomly stacked across the whole mix.
 - **5 deterministic styles** — `Club` (energy arc + bass swaps), `Progressive` (slow build & breakdown), `Harmonic` (scale-aligned flow), `Peak Time` (high drive, fast blends) and `Smooth` (gentle extended blends).

@@ -426,7 +426,6 @@ function App() {
                   <div className="mini-pills">
                     {([
                       ['compatible', 'Camelot match'],
-                      ['lock', 'Common key'],
                       ['off', 'Off'],
                     ] as const).map(([id, name]) => (
                       <button

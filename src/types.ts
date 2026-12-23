@@ -37,9 +37,9 @@ export type Track = {
 
 export type MixStyle = 'club' | 'progressive' | 'harmonic' | 'peak' | 'smooth';
 /** compatible = Camelot-wheel harmonic ordering with no pitch artefacts;
- *  lock = transpose all decks to a common key (±2 semitones max);
- *  off = energy/BPM arc only. */
-export type KeyMode = 'compatible' | 'lock' | 'off';
+ *  off = energy/BPM arc only. Key transposition is intentionally not used
+ *  because WSOLA time-stretch artefacts badly degrade audio quality. */
+export type KeyMode = 'compatible' | 'off';
 export type TransitionLength = 'short' | 'classic' | 'extended';
 
 export type MixSettings = {
