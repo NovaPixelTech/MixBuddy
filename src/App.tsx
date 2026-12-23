@@ -586,15 +586,13 @@ function App() {
 
               <div className="mix-legend">
                 {tracks.filter((t) => plan.layers.some((l) => l.trackId === t.id)).map((t) => {
-                  const shift = plan.keyShifts[t.id] ?? 0;
                   const plays = plan.layers.filter((l) => l.trackId === t.id).length;
                   return (
                     <div className="legend-item" key={`${t.id}-l`}>
                       <span className="legend-dot" style={{ background: makeIdColor(t.id) }} />
                       <span className="legend-name">{t.name}</span>
                       <span className="legend-time">
-                        {plan.targetKey && shift !== 0 ? `${shift > 0 ? '+' : ''}${shift} st` : 'orig key'}
-                        {' · '}{plays} run{plays > 1 ? 's' : ''}
+                        {'orig key'} · {plays} run{plays > 1 ? 's' : ''}
                       </span>
                     </div>
                   );

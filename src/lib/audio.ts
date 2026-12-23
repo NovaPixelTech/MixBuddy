@@ -9,7 +9,6 @@ import type {
   TrackAnalysis,
 } from '../types';
 import { detectKeyAndBands } from './key';
-import type { MusicalKey } from './key';
 import { stretchBuffer } from './stretch';
 
 export function uid(): string {
@@ -285,14 +284,12 @@ function loudnessGain(buffer: AudioBuffer | undefined): number {
 function createPreparedInfos(ready: Track[]): {
   infos: PreparedInfo[];
   targetBpm: number;
-  targetKey: MusicalKey | null;
   keyShifts: Record<string, number>;
   stretchAlphas: Record<string, number>;
 } {
   // Key transposition is intentionally not applied: WSOLA time-stretch at the
   // required alpha produced vocoder-like artifacts and badly degraded audio.
   // Tracks play at their original key; ordering uses tempo + energy arc only.
-  const targetKey = null;
   const ALPHA_MIN = 0.94;
   const ALPHA_MAX = 1.06;
   const shifts = ready.map(() => 0);
@@ -324,7 +321,7 @@ function createPreparedInfos(ready: Track[]): {
     const duration = a.duration / alpha;
     const u0 = a.beatMap.phase / alpha;
     const pu = P * rate;
-    keyShifts[t.id] = targetKey ? shifts[i] : 0;
+    keyShifts[t.id] = shifts[i];
     stretchAlphas[t.id] = Math.round(alpha * 10000) / 10000;
 
     const sample = (arr: number[], u: number) => {
@@ -346,7 +343,7 @@ function createPreparedInfos(ready: Track[]): {
       ),
     };
   });
-  return { infos, targetBpm, targetKey, keyShifts, stretchAlphas };
+  return { infos, targetBpm, keyShifts, stretchAlphas };
 }
 
 function arcTarget(pos: number, style: MixSettings['style']): number {
@@ -438,13 +435,13 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
   const ready = tracks.filter((t) => t.analysis && t.buffer);
   if (ready.length < 1) {
     return {
-      layers: [], events: [], totalDuration: 0, targetBpm: 120, targetKey: null,
+      layers: [], events: [], totalDuration: 0, targetBpm: 120,
       keyShifts: {}, stretchAlphas: {}, energyCurve: [], maxSimultaneous: 0,
       transitionBeats: 0, layerCount: 0,
     };
   }
 
-  const { infos, targetBpm, targetKey, keyShifts, stretchAlphas } = createPreparedInfos(ready);
+  const { infos, targetBpm, keyShifts, stretchAlphas } = createPreparedInfos(ready);
   const ordered = orderTracks(infos, settings);
   const n = ordered.length;
   const P = 60 / targetBpm;
@@ -584,7 +581,7 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
   }
 
   return {
-    layers, events, totalDuration, targetBpm, targetKey, keyShifts, stretchAlphas,
+    layers, events, totalDuration, targetBpm, keyShifts, stretchAlphas,
     energyCurve, maxSimultaneous: 2, transitionBeats, layerCount: layers.length,
   };
 }
