@@ -1,0 +1,617 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './App.css';
+import { SetMap } from './components/SetMap';
+import type { MixPlan, MixSettings, Track } from './types';
+import {
+  analyzeBuffer,
+  audioBufferToMp3,
+  buildMixPlan,
+  decodeFile,
+  fileDisplayName,
+  formatTime,
+  makeIdColor,
+  renderMix,
+  uid,
+} from './lib/audio';
+
+const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
+
+const DEFAULT_SETTINGS: MixSettings = {
+  style: 'club',
+  targetMinutes: 8,
+  introSeconds: 8,
+  outroSeconds: 12,
+};
+
+function App() {
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [settings, setSettings] = useState<MixSettings>(DEFAULT_SETTINGS);
+  const [plan, setPlan] = useState<MixPlan | null>(null);
+  const [mixUrl, setMixUrl] = useState<string | null>(null);
+
+  const [isRendering, setIsRendering] = useState(false);
+  const [renderProgress, setRenderProgress] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playhead, setPlayhead] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const mixUrlRef = useRef<string | null>(null);
+
+  const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
+  const analyzing = tracks.some((t) => t.status === 'decoding' || t.status === 'analyzing');
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((t) => (t === msg ? null : t)), 2800);
+  };
+
+  // Cleanup object URL
+  useEffect(() => {
+    return () => {
+      if (mixUrlRef.current) URL.revokeObjectURL(mixUrlRef.current);
+    };
+  }, []);
+
+  const updateTrack = useCallback((id: string, patch: Partial<Track>) => {
+    setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  }, []);
+
+  const processFiles = useCallback(async (files: FileList | File[]) => {
+    const list = Array.from(files).filter(
+      (f) => f.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|aac|flac|aiff|wma)$/i.test(f.name),
+    );
+    if (list.length === 0) {
+      showToast('No supported audio files found.');
+      return;
+    }
+
+    const newTracks: Track[] = list.map((file) => ({
+      id: uid(),
+      file,
+      name: fileDisplayName(file.name),
+      size: file.size,
+      status: 'pending' as const,
+      artHue: Math.floor(Math.random() * 360),
+    }));
+
+    setTracks((prev) => [...prev, ...newTracks]);
+    setPlan(null);
+
+    // Analyze sequentially to keep UI responsive
+    for (const track of newTracks) {
+      updateTrack(track.id, { status: 'decoding' });
+      try {
+        const buffer = await decodeFile(track.file);
+        updateTrack(track.id, { status: 'analyzing', buffer });
+        // yield to UI
+        await new Promise((r) => setTimeout(r, 30));
+        const analysis = analyzeBuffer(buffer);
+        updateTrack(track.id, { status: 'ready', analysis });
+      } catch (err) {
+        console.error(err);
+        updateTrack(track.id, { status: 'error', error: 'Could not decode this file.' });
+      }
+    }
+  }, [updateTrack]);
+
+  const onDrop = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    if (e.dataTransfer.files?.length) void processFiles(e.dataTransfer.files);
+  }, [processFiles]);
+
+  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files?.length) void processFiles(e.target.files);
+    e.target.value = '';
+  };
+
+  const removeTrack = (id: string) => {
+    setTracks((prev) => prev.filter((t) => t.id !== id));
+    setPlan(null);
+  };
+
+  const moveTrack = (id: string, dir: -1 | 1) => {
+    setTracks((prev) => {
+      const idx = prev.findIndex((t) => t.id === id);
+      if (idx < 0) return prev;
+      const next = idx + dir;
+      if (next < 0 || next >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(next, 0, item);
+      return copy;
+    });
+    setPlan(null);
+  };
+
+  const clearAll = () => {
+    setTracks([]);
+    setPlan(null);
+    if (mixUrlRef.current) {
+      URL.revokeObjectURL(mixUrlRef.current);
+      mixUrlRef.current = null;
+    }
+    setMixUrl(null);
+    setIsPlaying(false);
+    setPlayhead(0);
+    setDuration(0);
+  };
+
+  const handleGenerate = async () => {
+    if (readyTracks.length < 2) {
+      showToast('Add at least 2 analyzed tracks to build a mix.');
+      return;
+    }
+    setIsRendering(true);
+    setRenderProgress(0);
+    setPlan(null);
+    setIsPlaying(false);
+    try {
+      // Use the current tracks list order but only ready ones
+      const orderedReady = tracks.filter((t) => t.status === 'ready');
+      const nextPlan = buildMixPlan(orderedReady, settings);
+      setPlan(nextPlan);
+      // small yield so UI updates
+      await new Promise((r) => setTimeout(r, 50));
+      const buffer = await renderMix(orderedReady, nextPlan, (p) => setRenderProgress(p * 0.7));
+      const mp3 = await audioBufferToMp3(buffer, 192, (p) => setRenderProgress(0.7 + p * 0.3));
+      if (mixUrlRef.current) URL.revokeObjectURL(mixUrlRef.current);
+      const url = URL.createObjectURL(mp3);
+      mixUrlRef.current = url;
+      setMixUrl(url);
+      setDuration(buffer.duration);
+      setPlayhead(0);
+      showToast('Your mix is ready. Hit play!');
+    } catch (err) {
+      console.error(err);
+      showToast('Something went wrong while rendering the mix.');
+    } finally {
+      setIsRendering(false);
+      setRenderProgress(1);
+    }
+  };
+
+  const togglePlay = async () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      try {
+        await audio.play();
+        setIsPlaying(true);
+      } catch {
+        /* ignore */
+      }
+    } else {
+      audio.pause();
+      setIsPlaying(false);
+    }
+  };
+
+  const onTimeUpdate = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    setPlayhead(audio.currentTime);
+    setDuration(audio.duration || duration);
+  };
+
+  const onSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const t = Number(e.target.value);
+    audio.currentTime = t;
+    setPlayhead(t);
+  };
+
+  const downloadMix = () => {
+    if (!mixUrl) return;
+    const a = document.createElement('a');
+    a.href = mixUrl;
+    a.download = `mixbuddy-mix-${new Date().toISOString().slice(0, 10)}.mp3`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const totalDuration = readyTracks.reduce((acc, t) => acc + (t.analysis?.duration || 0), 0);
+  const avgBpm = readyTracks.length
+    ? Math.round((readyTracks.reduce((a, t) => a + (t.analysis?.bpm || 0), 0) / readyTracks.length) * 10) / 10
+    : 0;
+
+  return (
+    <div className="app">
+      <div className="bg-orb bg-orb-a" />
+      <div className="bg-orb bg-orb-b" />
+      <div className="bg-grid" />
+
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
+          <span className="brand-name">MixBuddy</span>
+          <span className="brand-tag">AI DJ</span>
+        </div>
+        <div className="topbar-right">
+          <a className="ghost-link" href="https://github.com/NovaPixelTech/MixBuddy" target="_blank" rel="noreferrer">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.865 8.17 6.839 9.49.5.092.682-.217.682-.482 0-.237-.008-.866-.013-1.7-2.782.604-3.369-1.34-3.369-1.34-.454-1.156-1.11-1.464-1.11-1.464-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.647 0 0 .84-.269 2.75 1.025A9.578 9.578 0 0112 6.836c.85.004 1.705.115 2.504.337 1.909-1.294 2.747-1.025 2.747-1.025.546 1.377.203 2.394.1 2.647.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.743 0 .267.18.578.688.48C19.138 20.167 22 16.418 22 12c0-5.523-4.477-10-10-10z"/></svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+      </header>
+
+      <main className="main">
+        <section className="hero">
+          <p className="eyebrow">
+            <span className="eyebrow-dot" />
+            Your personal AI DJ
+          </p>
+          <h1 className="hero-title">
+            Drop your tracks.
+            <span className="hero-title-accent"> Get a real mix.</span>
+          </h1>
+          <p className="hero-lead">
+            MixBuddy maps every beat, drop and mood shift, then beatmatches your tracks with tempo sync, EQ sweeps, and seamless crossfades &mdash; like a real DJ, automatically.
+          </p>
+          <div className="hero-stats">
+            <div className="stat">
+              <span className="stat-value">{tracks.length}</span>
+              <span className="stat-label">Tracks</span>
+            </div>
+            <div className="stat-divider" />
+            <div className="stat">
+              <span className="stat-value">{readyTracks.length ? formatTime(totalDuration) : '—'}</span>
+              <span className="stat-label">Total music</span>
+            </div>
+            <div className="stat-divider" />
+            <div className="stat">
+              <span className="stat-value">{avgBpm ? `${avgBpm}` : '—'}</span>
+              <span className="stat-label">Avg BPM</span>
+            </div>
+          </div>
+        </section>
+
+        <div className="workspace">
+          <section className="panel panel-import">
+            <div className="panel-head">
+              <div>
+                <p className="panel-step">01 / Import</p>
+                <h2 className="panel-title">Your tracks</h2>
+                <p className="panel-sub">Drop audio files or browse. MP3, WAV, M4A, FLAC, OGG & more.</p>
+              </div>
+              {tracks.length > 0 && (
+                <button className="btn-ghost" onClick={clearAll} type="button">Clear all</button>
+              )}
+            </div>
+
+            <div
+              className={`dropzone ${dragOver ? 'dropzone-active' : ''}`}
+              onDragEnter={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={(e) => { e.preventDefault(); setDragOver(false); }}
+              onDrop={onDrop}
+              onClick={() => fileInputRef.current?.click()}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click(); }}
+              role="button"
+              tabIndex={0}
+              aria-label="Drop audio files here or click to browse"
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={ACCEPT}
+                multiple
+                onChange={onFileChange}
+                hidden
+              />
+              <div className="dropzone-icon">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M12 16V4m0 0 4 4m-4-4-4 4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+                  <path d="M4 20h16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/>
+                </svg>
+              </div>
+              <div className="dropzone-text">
+                <span className="dropzone-main">Drop your music here</span>
+                <span className="dropzone-sub">or click to browse your files</span>
+              </div>
+              <span className="dropzone-badge">Multi-file</span>
+            </div>
+
+            {tracks.length > 0 && (
+              <ul className="track-list">
+                {tracks.map((track, index) => (
+                  <li key={track.id} className={`track-row track-${track.status}`}>
+                    <div className="track-index">
+                      <span className="track-index-num">{String(index + 1).padStart(2, '0')}</span>
+                      <span className="track-color" style={{ background: makeIdColor(track.id) }} />
+                    </div>
+                    <div className="track-info">
+                      <div className="track-name" title={track.name}>{track.name}</div>
+                      <div className="track-meta">
+                        {track.status === 'ready' && track.analysis ? (
+                          <>
+                            <span className="meta-pill">{Math.round(track.analysis.bpm)} BPM</span>
+                            <span className="meta-pill">{formatTime(track.analysis.duration)}</span>
+                            <span className="meta-pill meta-mood">{track.analysis.mood}</span>
+                            <span className="meta-pill">Drop {formatTime(track.analysis.beatMap.dropAt)}</span>
+                            <span className="meta-pill meta-energy">
+                              <span className="energy-bar"><span className="energy-fill" style={{ width: `${Math.round(track.analysis.energy * 100)}%` }} /></span>
+                              {Math.round(track.analysis.energy * 100)}%
+                            </span>
+                          </>
+                        ) : track.status === 'error' ? (
+                          <span className="meta-error">{track.error || 'Error'}</span>
+                        ) : (
+                          <span className="meta-pending">
+                            <span className="dot-pulse" />
+                            {track.status === 'decoding' ? 'Decoding audio…' : track.status === 'analyzing' ? 'Analyzing beats…' : 'Queued'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="track-actions">
+                      <button className="icon-btn" type="button" onClick={() => moveTrack(track.id, -1)} disabled={index === 0} aria-label="Move up" title="Move up">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M18 15l-6-6-6 6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                      </button>
+                      <button className="icon-btn" type="button" onClick={() => moveTrack(track.id, 1)} disabled={index === tracks.length - 1} aria-label="Move down" title="Move down">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                      </button>
+                      <button className="icon-btn icon-btn-danger" type="button" onClick={() => removeTrack(track.id)} aria-label="Remove track" title="Remove">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {tracks.length === 0 && (
+              <div className="empty-hint">
+                <div className="empty-notes" aria-hidden="true">
+                  <span>♪</span><span>♫</span><span>♩</span>
+                </div>
+                <p>Your setlist is empty. Import a few tracks to get started.</p>
+              </div>
+            )}
+          </section>
+
+          <section className="panel panel-settings">
+            <div className="panel-head">
+              <div>
+                <p className="panel-step">02 / Mix style</p>
+                <h2 className="panel-title">Craft your vibe</h2>
+                <p className="panel-sub">Choose how MixBuddy blends your tracks.</p>
+              </div>
+            </div>
+
+            <div className="settings-grid">
+              <label className="field">
+                <span className="field-label">Mix style</span>
+                <div className="style-pills">
+                  {(['club', 'smooth', 'energetic'] as const).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className={`style-pill ${settings.style === s ? 'active' : ''}`}
+                      onClick={() => setSettings((p) => ({ ...p, style: s }))}
+                    >
+                      <span className="style-pill-name">{s === 'club' ? 'Club' : s === 'smooth' ? 'Smooth' : 'Energetic'}</span>
+                      <span className="style-pill-desc">
+                        {s === 'club' ? 'Build & peak' : s === 'smooth' ? 'Gentle flow' : 'High energy'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </label>
+
+              <label className="field">
+                <div className="field-row">
+                  <span className="field-label">Target length</span>
+                  <span className="field-value">{settings.targetMinutes} min</span>
+                </div>
+                <input
+                  type="range"
+                  min={3}
+                  max={30}
+                  value={settings.targetMinutes}
+                  onChange={(e) => setSettings((p) => ({ ...p, targetMinutes: Number(e.target.value) }))}
+                  className="range"
+                />
+                <div className="range-scale"><span>3 min</span><span>30 min</span></div>
+              </label>
+
+              <div className="field-row-2">
+                <label className="field">
+                  <div className="field-row">
+                    <span className="field-label">Intro</span>
+                    <span className="field-value">{settings.introSeconds}s</span>
+                  </div>
+                  <input
+                    type="range" min={0} max={30} value={settings.introSeconds}
+                    onChange={(e) => setSettings((p) => ({ ...p, introSeconds: Number(e.target.value) }))}
+                    className="range"
+                  />
+                </label>
+                <label className="field">
+                  <div className="field-row">
+                    <span className="field-label">Outro</span>
+                    <span className="field-value">{settings.outroSeconds}s</span>
+                  </div>
+                  <input
+                    type="range" min={0} max={40} value={settings.outroSeconds}
+                    onChange={(e) => setSettings((p) => ({ ...p, outroSeconds: Number(e.target.value) }))}
+                    className="range"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="generate-box">
+              <button
+                type="button"
+                className={`btn-generate ${isRendering ? 'is-working' : ''}`}
+                onClick={handleGenerate}
+                disabled={isRendering || analyzing || readyTracks.length < 2}
+              >
+                <span className="btn-generate-glow" />
+                <span className="btn-generate-inner">
+                  {isRendering ? (
+                    <>
+                      <span className="spinner" />
+                      {renderProgress < 0.7 ? 'Mixing your tracks' : 'Mastering MP3'}… {Math.round(renderProgress * 100)}%
+                    </>
+                  ) : analyzing ? (
+                    <>
+                      <span className="spinner" />
+                      Analyzing tracks…
+                    </>
+                  ) : (
+                    <>
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 3 4 14h7l-1 7 9-11h-7l1-7Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/></svg>
+                      Generate DJ Mix
+                    </>
+                  )}
+                </span>
+              </button>
+              <p className="generate-note">
+                {readyTracks.length < 2
+                  ? 'Add at least 2 tracks to generate a mix.'
+                  : `Ready to mix ${readyTracks.length} tracks into a ${settings.style} set.`}
+              </p>
+            </div>
+          </section>
+        </div>
+
+        <section className="panel panel-result">
+          <div className="panel-head">
+            <div>
+              <p className="panel-step">03 / Your mix</p>
+              <h2 className="panel-title">The final set</h2>
+              <p className="panel-sub">
+                {plan ? `${plan.items.length} tracks · ${plan.parts.length} mix sections · ${formatTime(plan.totalDuration)} · ~${plan.avgBpm} BPM` : 'Your generated mix will appear here.'}
+              </p>
+            </div>
+            {mixUrl && (
+              <button className="btn-secondary" type="button" onClick={downloadMix}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                Download MP3
+              </button>
+            )}
+          </div>
+
+          {plan && plan.items.length > 0 ? (
+            <div className="result-body">
+              <SetMap plan={plan} tracks={tracks} playhead={playhead} />
+              <div className="timeline">
+                <div className="timeline-bar">
+                  {plan.items.map((item, i) => {
+                    const t = tracks.find((x) => x.id === item.trackId);
+                    const left = (item.startAt / plan.totalDuration) * 100;
+                    const width = ((item.outAt - item.inAt) / plan.totalDuration) * 100;
+                    return (
+                      <div
+                        key={`${item.trackId}-${i}`}
+                        className="timeline-seg"
+                        style={{
+                          left: `${left}%`,
+                          width: `${width}%`,
+                          background: `linear-gradient(135deg, ${makeIdColor(item.trackId)}, ${makeIdColor(item.trackId)}88)`,
+                        }}
+                        title={t?.name || 'Track'}
+                      >
+                        <span className="timeline-seg-label">{t?.name || `Track ${i + 1}`}</span>
+                      </div>
+                    );
+                  })}
+                  {duration > 0 && (
+                    <div className="timeline-playhead" style={{ left: `${(playhead / duration) * 100}%` }} />
+                  )}
+                </div>
+                <div className="timeline-scale">
+                  <span>0:00</span>
+                  <span>{formatTime(plan.totalDuration / 2)}</span>
+                  <span>{formatTime(plan.totalDuration)}</span>
+                </div>
+              </div>
+
+              <div className="mix-legend">
+                {plan.items.map((item, i) => {
+                  const t = tracks.find((x) => x.id === item.trackId);
+                  return (
+                    <div className="legend-item" key={`${item.trackId}-l-${i}`}>
+                      <span className="legend-dot" style={{ background: makeIdColor(item.trackId) }} />
+                      <span className="legend-name">{t?.name || 'Track'}</span>
+                      <span className="legend-time">{formatTime(item.startAt)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {mixUrl && (
+                <div className="player">
+                  <button type="button" className="play-btn" onClick={togglePlay} aria-label={isPlaying ? 'Pause' : 'Play'}>
+                    {isPlaying ? (
+                      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="3.2" height="14" rx="1"/><rect x="14.8" y="5" width="3.2" height="14" rx="1"/></svg>
+                    ) : (
+                      <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5L7 5.5Z"/></svg>
+                    )}
+                  </button>
+                  <div className="player-body">
+                    <div className="player-top">
+                      <span className="player-title">MixBuddy Mix</span>
+                      <span className="player-time">{formatTime(playhead)} <span className="player-time-dim">/ {formatTime(duration || plan.totalDuration)}</span></span>
+                    </div>
+                    <input
+                      type="range"
+                      className="range range-seek"
+                      min={0}
+                      max={duration || plan.totalDuration || 0}
+                      step={0.1}
+                      value={Math.min(playhead, duration || plan.totalDuration || 0)}
+                      onChange={onSeek}
+                    />
+                  </div>
+                  <audio
+                    ref={audioRef}
+                    src={mixUrl}
+                    onTimeUpdate={onTimeUpdate}
+                    onLoadedMetadata={onTimeUpdate}
+                    onEnded={() => setIsPlaying(false)}
+                    onPause={() => setIsPlaying(false)}
+                    onPlay={() => setIsPlaying(true)}
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="result-empty">
+              <div className="result-empty-visual" aria-hidden="true">
+                <div className="eq">
+                  {Array.from({ length: 24 }).map((_, i) => (
+                    <span key={i} className="eq-bar" style={{ animationDelay: `${i * 0.06}s`, height: `${20 + (Math.sin(i * 0.7) + 1) * 25}px` }} />
+                  ))}
+                </div>
+              </div>
+              <p className="result-empty-title">No mix yet</p>
+              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy will handle the beatmatching and transitions.</p>
+            </div>
+          )}
+        </section>
+      </main>
+
+      <footer className="footer">
+        <span className="footer-brand"><span className="brand-mark small" aria-hidden="true"><span/><span/><span/></span> MixBuddy</span>
+        <span className="footer-note">Made for music lovers. Mixes are crafted locally in your browser.</span>
+      </footer>
+
+      {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+    </div>
+  );
+}
+
+export default App;
