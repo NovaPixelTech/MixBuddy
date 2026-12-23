@@ -18,8 +18,8 @@ const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
 const DEFAULT_SETTINGS: MixSettings = {
   style: 'club',
-  keyMode: 'auto',
-  density: 'full',
+  keyMode: 'compatible',
+  transition: 'classic',
   targetMinutes: 8,
   introSeconds: 8,
   outroSeconds: 12,
@@ -29,8 +29,8 @@ const STYLES = [
   { id: 'club', name: 'Club', desc: 'Energy arc + bass swaps' },
   { id: 'progressive', name: 'Progressive', desc: 'Slow build & breakdown' },
   { id: 'harmonic', name: 'Harmonic', desc: 'Scale-locked flow' },
-  { id: 'peak', name: 'Peak Time', desc: '3–4 decks, high drive' },
-  { id: 'smooth', name: 'Smooth', desc: 'Gentle layered blend' },
+  { id: 'peak', name: 'Peak Time', desc: 'High drive, fast blends' },
+  { id: 'smooth', name: 'Smooth', desc: 'Gentle extended blends' },
 ] as const;
 
 function App() {
@@ -168,7 +168,7 @@ function App() {
       // small yield so UI updates
       await new Promise((r) => setTimeout(r, 50));
       const buffer = await renderLayeredMix(orderedReady, nextPlan, (p) => setRenderProgress(p * 0.7));
-      const mp3 = await audioBufferToMp3(buffer, 192, (p) => setRenderProgress(0.7 + p * 0.3));
+      const mp3 = await audioBufferToMp3(buffer, 256, (p) => setRenderProgress(0.7 + p * 0.3));
       if (mixUrlRef.current) URL.revokeObjectURL(mixUrlRef.current);
       const url = URL.createObjectURL(mp3);
       mixUrlRef.current = url;
@@ -266,7 +266,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy detects every beat, drop and musical key, transposes your tracks into one common scale, then layers 2&ndash;4 decks simultaneously on a locked beat grid with EQ separation, bass swaps and filter sweeps &mdash; a real DJ mix, automatically.
+            MixBuddy detects every beat, drop and musical key, sequences tracks by Camelot harmony, then beatmatches them with phrase-aligned short overlaps, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -422,11 +422,11 @@ function App() {
 
               <div className="field-row-2">
                 <label className="field">
-                  <span className="field-label">Harmonic key lock</span>
+                  <span className="field-label">Harmonic mixing</span>
                   <div className="mini-pills">
                     {([
-                      ['auto', 'Auto key'],
-                      ['first', 'First track'],
+                      ['compatible', 'Camelot match'],
+                      ['lock', 'Common key'],
                       ['off', 'Off'],
                     ] as const).map(([id, name]) => (
                       <button
@@ -441,18 +441,18 @@ function App() {
                   </div>
                 </label>
                 <label className="field">
-                  <span className="field-label">Simultaneous decks</span>
+                  <span className="field-label">Transition length</span>
                   <div className="mini-pills">
                     {([
-                      ['light', '2 decks'],
-                      ['balanced', '3 decks'],
-                      ['full', 'Up to 4'],
+                      ['short', '4 beats'],
+                      ['classic', '8 beats'],
+                      ['extended', '16 beats'],
                     ] as const).map(([id, name]) => (
                       <button
                         key={id}
                         type="button"
-                        className={`mini-pill ${settings.density === id ? 'active' : ''}`}
-                        onClick={() => setSettings((p) => ({ ...p, density: id }))}
+                        className={`mini-pill ${settings.transition === id ? 'active' : ''}`}
+                        onClick={() => setSettings((p) => ({ ...p, transition: id }))}
                       >
                         {name}
                       </button>
@@ -533,7 +533,7 @@ function App() {
               <p className="generate-note">
                 {readyTracks.length < 2
                   ? 'Add at least 2 tracks to generate a mix.'
-                  : `Ready to lock ${readyTracks.length} tracks to one key & beat grid in a ${settings.style} set.`}
+                  : `Ready to mix ${readyTracks.length} tracks with harmonic phrasing & clean 2-deck transitions.`}
               </p>
             </div>
           </section>
@@ -546,7 +546,7 @@ function App() {
               <h2 className="panel-title">The final set</h2>
               <p className="panel-sub">
                 {plan
-                  ? `${plan.layerCount} tracks · ${plan.events.length} mix events · up to ${plan.maxSimultaneous} decks at once · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · ${plan.targetKey ? `${plan.targetKey.name} / ${plan.targetKey.camelot}` : 'natural key'}`
+                  ? `${plan.layerCount} tracks · ${plan.events.length} mix cues · ${plan.transitionBeats}-beat EQ transitions · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · ${plan.targetKey ? `${plan.targetKey.name} / ${plan.targetKey.camelot}` : 'Camelot harmonic match'}`
                   : 'Your generated mix will appear here.'}
               </p>
             </div>
@@ -563,8 +563,8 @@ function App() {
               <SetMap plan={plan} playhead={playhead} />
               <div className="timeline">
                 <div className="timeline-caption">
-                  <span>Multi-deck lanes · overlapping bars play simultaneously</span>
-                  <span className="timeline-eq-key">EQ: <b>bass</b> · <b>mid</b> · <b>high</b> · <b>full</b></span>
+                  <span>Deck lanes · tracks overlap only during short EQ transitions</span>
+                  <span className="timeline-eq-key"><b>Equal-power</b> crossfade · <b>EQ bass swap</b> · <b>bar-locked</b></span>
                 </div>
                 <div className="timeline-lanes-wrap">
                   {tracks.filter((t) => plan.layers.some((l) => l.trackId === t.id)).map((t) => (

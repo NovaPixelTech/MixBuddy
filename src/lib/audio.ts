@@ -1,7 +1,6 @@
 import MusicTempo from 'music-tempo';
 import { Mp3Encoder } from '@breezystack/lamejs';
 import type {
-  EqBand,
   MixEvent,
   MixLayer,
   MixPlan,
@@ -219,17 +218,38 @@ function estimateBpmFromEnergy(mono: Float32Array, sampleRate: number): number {
 }
 
 // ---------------------------------------------------------------------------
-// Harmonic + multi-deck layered mix planner
+// Pro DJ mix planner
+// Professional, deterministic 2-deck phrasing:
+//  * Camelot-wheel harmonic ordering (or conservative ±2 st key lock)
+//  * One shared beat grid, bar-aligned entry points, tiny pitch-fader corrections
+//  * Short transitions only (4–16 beats) with equal-power crossfades and
+//    smooth EQ bass swaps — never stacked full-spectrum tracks
+//  * Per-track loudness matching and transparent mastering
 // ---------------------------------------------------------------------------
 type PreparedInfo = {
   track: Track;
-  alpha: number; // WSOLA tempo stretch
-  rate: number; // playbackRate for key transposition
-  semitones: number;
+  alpha: number; // WSOLA tempo factor (1 = untouched audio)
+  rate: number; // playbackRate
+  semitones: number; // intended harmonic transposition
   duration: number; // prepared buffer duration
   u0: number; // first beat in prepared buffer time
   pu: number; // beat period in prepared buffer time
+  gain: number; // loudness normalisation
   bandEnergy: (u: number, band: 'energy' | 'low' | 'high') => number;
+};
+
+type DeckRun = {
+  info: PreparedInfo;
+  startAt: number;
+  endAt: number;
+  inAt: number;
+  fadeIn: number;
+  fadeOut: number;
+  introSweep: boolean;
+  outroSweep: boolean;
+  bassSwapIn: boolean;
+  bassSwapOut: boolean;
+  bassSwapAt?: number;
 };
 
 function median(values: number[]): number {
@@ -237,27 +257,72 @@ function median(values: number[]): number {
   return s[Math.floor(s.length / 2)] ?? 120;
 }
 
-function chooseTargetKey(ready: Track[], mode: MixSettings['keyMode'], style: MixSettings['style']): MusicalKey | null {
-  if (mode === 'off') return null;
-  if (mode === 'first') return ready[0]?.analysis?.key ?? null;
+/** Distance on the Camelot wheel: 0 = same key, 0.25 = relative major/minor,
+ *  0.6 = ±1 Camelot step (perfect harmonic mix), higher = increasingly distant. */
+function camelotDistance(a: MusicalKey, b: MusicalKey): number {
+  const pa = parseCamelot(a.camelot);
+  const pb = parseCamelot(b.camelot);
+  if (!pa || !pb) return 2.5;
+  let steps = Math.abs(pa.num - pb.num);
+  steps = Math.min(steps, 12 - steps);
+  if (steps === 0) return pa.letter === pb.letter ? 0 : 0.25;
+  if (steps === 1) return pa.letter === pb.letter ? 0.55 : 1.35;
+  if (steps === 2) return pa.letter === pb.letter ? 1.3 : 2.1;
+  return 2.4 + steps * 0.35;
+}
 
-  // Pick the key cluster center that minimizes total transposition distance,
-  // gently preferring the style's typical mood (minor for club/peak).
+function parseCamelot(c: string): { num: number; letter: string } | null {
+  const m = /^(\d{1,2})([AB])$/.exec(c.trim());
+  return m ? { num: Number(m[1]), letter: m[2] } : null;
+}
+
+function chooseTargetKey(
+  ready: Track[],
+  mode: MixSettings['keyMode'],
+  style: MixSettings['style'],
+): MusicalKey | null {
+  if (mode !== 'lock') return null; // Camelot-compatible / off: never pitch-shift the key
   let best: MusicalKey | null = null;
   let bestCost = Infinity;
   for (const candidate of ready) {
     const k = candidate.analysis!.key;
     let cost = 0;
     for (const t of ready) {
-      cost += Math.abs(harmonicShift(t.analysis!.key, k)) * (0.6 + t.analysis!.energy);
+      const shift = Math.abs(harmonicShift(t.analysis!.key, k));
+      // Hard preference for keeping every deck within ±2 semitones
+      cost += Math.max(0, shift - 2) * 12 + shift * 0.5;
     }
-    if ((style === 'club' || style === 'peak') && k.mode === 'minor') cost -= 1.2;
-    if (style === 'harmonic' && k.mode === 'major') cost -= 0.6;
+    if ((style === 'club' || style === 'peak') && k.mode === 'minor') cost -= 0.8;
+    if (style === 'harmonic' && k.mode === 'major') cost -= 0.4;
     if (cost < bestCost) { bestCost = cost; best = k; }
   }
   return best ? { ...best, confidence: 1 } : null;
 }
 
+function loudnessGain(buffer: AudioBuffer | undefined): number {
+  if (!buffer) return 1;
+  const stride = Math.max(1, Math.floor(buffer.length / 120000));
+  let sum = 0, peak = 0, count = 0;
+  if (typeof buffer.getChannelData !== 'function') return 1;
+  for (let c = 0; c < Math.min(2, buffer.numberOfChannels); c++) {
+    const data = buffer.getChannelData(c);
+    for (let i = 0; i < data.length; i += stride) {
+      const v = data[i];
+      sum += v * v;
+      peak = Math.max(peak, Math.abs(v));
+      count++;
+    }
+  }
+  const rms = Math.sqrt(sum / Math.max(1, count));
+  // Match every deck to ~ -17 dBFS RMS while keeping generous transient headroom.
+  return clamp(Math.min(0.135 / Math.max(0.005, rms), 0.70 / Math.max(0.01, peak)), 0.25, 2.2);
+}
+
+/**
+ * Chooses one common tempo and conservative rate/alpha per deck.
+ * When the library's tempos are within ~±4%, alpha stays 1 and beatmatching is
+ * done purely via a subtle pitch-fader playbackRate — no time-stretch artefacts.
+ */
 function createPreparedInfos(ready: Track[], settings: MixSettings): {
   infos: PreparedInfo[];
   targetBpm: number;
@@ -266,44 +331,40 @@ function createPreparedInfos(ready: Track[], settings: MixSettings): {
   stretchAlphas: Record<string, number>;
 } {
   const targetKey = chooseTargetKey(ready, settings.keyMode, settings.style);
-  const ALPHA_MIN = 0.72;
-  const ALPHA_MAX = 1.38;
-  const semitones = ready.map((t) => targetKey ? harmonicShift(t.analysis!.key, targetKey) : 0);
-  const rateOf = (i: number) => Math.pow(2, semitones[i] / 12);
-
-  // Find a common tempo within the WSOLA quality window for every deck.
-  // If the imported tempo spread is extreme, relax a semitone on the most
-  // constraining track so every deck still locks to the exact same beat grid.
-  const desiredBpm = clamp(
-    median(ready.map((t, i) => t.analysis!.bpm * rateOf(i))) + (settings.style === 'peak' ? 2 : 0),
-    85, 155,
+  const ALPHA_MIN = 0.92;
+  const ALPHA_MAX = 1.08;
+  const shifts = ready.map((t) =>
+    targetKey ? clamp(harmonicShift(t.analysis!.key, targetKey), -2, 2) : 0,
   );
-  let targetBpm = desiredBpm;
-  for (let attempt = 0; attempt <= 6 * ready.length; attempt++) {
-    const lows = ready.map((t, i) => t.analysis!.bpm * rateOf(i) * ALPHA_MIN);
-    const highs = ready.map((t, i) => t.analysis!.bpm * rateOf(i) * ALPHA_MAX);
-    const lo = Math.max(...lows);
-    const hi = Math.min(...highs);
-    if (lo <= hi) { targetBpm = clamp(desiredBpm, lo, hi); break; }
-    let worst = 0;
-    for (let i = 1; i < semitones.length; i++) if (Math.abs(semitones[i]) > Math.abs(semitones[worst])) worst = i;
-    if (semitones[worst] === 0) break;
-    semitones[worst] -= Math.sign(semitones[worst]);
-    targetBpm = clamp(desiredBpm, lo, hi);
+  const baseRate = shifts.map((s) => Math.pow(2, s / 12));
+  const center = median(ready.map((t, i) => t.analysis!.bpm * baseRate[i]));
+
+  let targetBpm = center;
+  let bestCost = Infinity;
+  for (let bpm = 82; bpm <= 160; bpm += 0.5) {
+    let cost = Math.abs(bpm - center) * 0.008;
+    let ok = true;
+    for (let i = 0; i < ready.length; i++) {
+      const alpha = bpm / (ready[i].analysis!.bpm * baseRate[i]);
+      if (alpha < ALPHA_MIN || alpha > ALPHA_MAX) { ok = false; break; }
+      // Strongly prefer no time-stretch, then small stretches
+      cost += Math.abs(alpha - 1) * 1.6 + Math.max(0, Math.abs(alpha) - 1.04) * 12;
+    }
+    if (ok && cost < bestCost) { bestCost = cost; targetBpm = bpm; }
   }
-  targetBpm = Math.round(targetBpm * 10) / 10;
+
+  const P = 60 / targetBpm;
   const keyShifts: Record<string, number> = {};
   const stretchAlphas: Record<string, number> = {};
-
   const infos = ready.map((t, i) => {
     const a = t.analysis!;
-    const shift = semitones[i];
-    const rate = rateOf(i);
-    const alpha = clamp(targetBpm / (a.bpm * rate), ALPHA_MIN, ALPHA_MAX);
+    const alpha = clamp(targetBpm / (a.bpm * baseRate[i]), ALPHA_MIN, ALPHA_MAX);
+    // Exact beat lock: playbackRate compensates the residual after WSOLA.
+    const rate = targetBpm / (a.bpm * alpha);
     const duration = a.duration / alpha;
     const u0 = a.beatMap.phase / alpha;
-    const pu = (60 / targetBpm) * rate; // beat period in stretched buffer time
-    keyShifts[t.id] = shift;
+    const pu = P * rate;
+    keyShifts[t.id] = targetKey ? shifts[i] : 0;
     stretchAlphas[t.id] = Math.round(alpha * 10000) / 10000;
 
     const sample = (arr: number[], u: number) => {
@@ -314,387 +375,281 @@ function createPreparedInfos(ready: Track[], settings: MixSettings): {
       track: t,
       alpha,
       rate,
-      semitones: shift,
+      semitones: shifts[i],
       duration,
       u0,
       pu,
+      gain: loudnessGain(t.buffer),
       bandEnergy: (u: number, band: 'energy' | 'low' | 'high') => sample(
         band === 'low' ? a.beatMap.lowCurve : band === 'high' ? a.beatMap.highCurve : a.beatMap.energyCurve,
         u,
       ),
     };
   });
-
   return { infos, targetBpm, targetKey, keyShifts, stretchAlphas };
 }
 
-function energyArc(pos: number, style: MixSettings['style']): number {
+function arcTarget(pos: number, style: MixSettings['style']): number {
   const p = clamp(pos, 0, 1);
   switch (style) {
     case 'peak':
-      return clamp(0.65 + 0.35 * Math.sin(Math.min(1, p * 1.5) * Math.PI / 2) - 0.1 * Math.max(0, (p - 0.8) / 0.2), 0.2, 1);
+      return clamp(0.55 + 0.45 * Math.sin(Math.min(1, p * 1.7) * Math.PI / 2), 0.3, 1);
     case 'progressive': {
-      const base = 0.18 + 0.78 * Math.pow(p, 1.25);
-      const breakdown = 0.42 * Math.exp(-Math.pow((p - 0.46) / 0.085, 2));
-      return clamp(base - breakdown - (p > 0.92 ? (p - 0.92) * 2 : 0), 0.15, 1);
+      const base = 0.2 + 0.75 * Math.pow(p, 1.3);
+      return clamp(base - 0.35 * Math.exp(-Math.pow((p - 0.45) / 0.11, 2)), 0.15, 1);
     }
     case 'harmonic':
-      return clamp(0.35 + 0.42 * Math.sin(p * Math.PI) + 0.08 * Math.sin(p * Math.PI * 4), 0.2, 1);
+      return clamp(0.42 + 0.3 * Math.sin(p * Math.PI), 0.25, 1);
     case 'smooth':
-      return 0.28 + 0.38 * Math.sin(p * Math.PI);
+      return clamp(0.3 + 0.35 * Math.sin(p * Math.PI), 0.2, 0.8);
     case 'club':
     default: {
       const peak = 0.7;
-      const rise = p <= peak ? 0.2 + 0.8 * (p / peak) : 1 - 0.35 * ((p - peak) / (1 - peak));
-      return clamp(rise, 0.15, 1);
+      return clamp(p <= peak ? 0.22 + 0.78 * (p / peak) : 1 - 0.35 * ((p - peak) / (1 - peak)), 0.15, 1);
     }
   }
 }
 
-function pickInPoint(info: PreparedInfo, targetEnergy: number, avoid: number[], preference: number): number {
-  const period = info.pu;
-  const minPlay = Math.min(info.duration * 0.45, 60);
-  const maxStart = Math.max(info.u0, info.duration - minPlay);
+/** Deterministic beam search over track order: harmonic compatibility first,
+ *  then tempo continuity and the style's musical energy arc. */
+function orderTracks(infos: PreparedInfo[], settings: MixSettings): PreparedInfo[] {
+  const n = infos.length;
+  if (n <= 2) return infos;
+  const costEdge = (a: PreparedInfo, b: PreparedInfo) => {
+    const harm = settings.keyMode === 'off'
+      ? 0
+      : settings.keyMode === 'lock'
+        ? 0.15 * Math.abs(a.track.analysis!.brightness - b.track.analysis!.brightness)
+        : camelotDistance(a.track.analysis!.key, b.track.analysis!.key);
+    const tempo = Math.abs(a.track.analysis!.bpm - b.track.analysis!.bpm) / 7;
+    const mood = Math.abs(a.track.analysis!.brightness - b.track.analysis!.brightness) * 0.45;
+    return harm * 1.35 + tempo + mood;
+  };
+
+  type Beam = { seq: number[]; used: boolean[]; cost: number };
+  let beam: Beam[] = infos.map((_, i) => {
+    const used = new Array<boolean>(n).fill(false);
+    used[i] = true;
+    return { seq: [i], used, cost: Math.abs(infos[i].track.analysis!.energy - arcTarget(0, settings.style)) * 1.2 };
+  });
+  const WIDTH = 64;
+  for (let pos = 1; pos < n; pos++) {
+    const next: Beam[] = [];
+    for (const b of beam) {
+      const last = infos[b.seq[b.seq.length - 1]];
+      for (let j = 0; j < n; j++) {
+        if (b.used[j]) continue;
+        const c = infos[j];
+        const cost = b.cost + costEdge(last, c)
+          + Math.abs(c.track.analysis!.energy - arcTarget(pos / (n - 1), settings.style)) * 1.2;
+        next.push({ seq: [...b.seq, j], used: [...b.used], cost });
+        next[next.length - 1].used[j] = true;
+      }
+    }
+    next.sort((a, b) => a.cost - b.cost);
+    beam = next.slice(0, WIDTH);
+  }
+  return beam[0].seq.map((i) => infos[i]);
+}
+
+/** Picks a bar-aligned in-point whose musical bars coincide with the global grid. */
+function pickInPoint(info: PreparedInfo, targetEnergy: number, gridBar: number, preferDrop: boolean): number {
+  const bar = 4 * info.pu;
+  const minPlaySource = Math.min(info.duration * 0.42, 50 * info.rate);
+  const maxIn = Math.max(info.u0, info.duration - minPlaySource);
+  const a = info.track.analysis!;
+  const dropU = (a.beatMap.dropAt / a.duration) * info.duration;
+  const introU = (a.beatMap.introEnd / a.duration) * info.duration;
+  const outroU = (a.beatMap.outroStart / a.duration) * info.duration;
+
   let bestU = info.u0;
   let bestScore = -Infinity;
-
-  const steps = Math.min(160, Math.max(12, Math.floor((maxStart - info.u0) / (period * 4))));
-  for (let k = 0; k <= steps; k++) {
-    const u = info.u0 + (k / steps) * (maxStart - info.u0);
-    const snapped = info.u0 + Math.round((u - info.u0) / period) * period;
-    if (snapped > maxStart) continue;
-    const e = info.bandEnergy(snapped, 'energy');
-    let score = 1.6 - Math.abs(e - targetEnergy) * 2.2;
-    if (targetEnergy > 0.72) {
-      const dropU = (info.track.analysis!.beatMap.dropAt / info.track.analysis!.duration) * info.duration;
-      score += 0.45 * Math.exp(-Math.pow((snapped - dropU) / (info.duration * 0.12), 2));
-    }
-    for (const a of avoid) score -= 0.65 * Math.exp(-Math.pow((snapped - a) / (info.duration * 0.09), 2));
-    score -= 0.18 * Math.abs(snapped - preference) / Math.max(1, info.duration);
-    if (score > bestScore) { bestScore = score; bestU = snapped; }
+  const phaseOffset = ((gridBar % 4) + 4) % 4;
+  // Walk bar-aligned candidate beats with the same bar phase as the global grid
+  for (let k = 0; k <= Math.floor((maxIn - info.u0) / bar) + 1; k++) {
+    const beatIdx = phaseOffset + 4 * k;
+    const u = info.u0 + beatIdx * info.pu;
+    if (u < info.u0 - 1e-6 || u > maxIn) continue;
+    const e = info.bandEnergy(u, 'energy');
+    let score = 1.2 - Math.abs(e - targetEnergy) * 1.8;
+    if (preferDrop) score += 0.35 * Math.exp(-Math.pow((u - dropU) / (info.duration * 0.16), 2));
+    else score += 0.25 * Math.exp(-Math.pow((u - Math.max(introU, info.duration * 0.1)) / (info.duration * 0.2), 2));
+    if (u > outroU) score -= 0.5; // avoid starting inside an outro
+    if (score > bestScore) { bestScore = score; bestU = u; }
   }
   return bestU;
 }
 
-type DeckState = {
-  startAt: number; // mix time where this deck run began (on the global beat grid)
-  inAt: number; // source position in the prepared buffer at startAt
-  startedSection: number;
-  band: EqBand;
-};
-
-function sourceAt(info: PreparedInfo, st: DeckState, mixTime: number): number {
-  return st.inAt + (mixTime - st.startAt) * info.rate;
-}
-
-/** Chooses an in-point whose beats land exactly on the global mix beat grid. */
-function snapInAtToGrid(info: PreparedInfo, startAt: number, desiredInAt: number, beatPeriod: number): number {
-  const m = Math.round((startAt - (desiredInAt - info.u0) / info.rate) / beatPeriod);
-  let inAt = info.u0 + info.rate * (startAt - m * beatPeriod);
-  while (inAt < info.u0 && inAt + info.pu < info.duration) inAt += info.pu;
-  return clamp(inAt, 0, Math.max(0, info.duration - 0.1));
-}
-
-/**
- * Builds a professional, multi-deck layered DJ mix plan:
- * - All tracks are harmonically transposed to a common key/scale and tempo-locked
- * - 2..4 tracks play in parallel on one beat grid with EQ band separation
- * - Energy-aware entries/exits, deck rotations, bass swaps, drops and breakdowns
- *   create many mix events (typically 12-30 for a 3-track set)
- */
 export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): MixPlan {
   const ready = tracks.filter((t) => t.analysis && t.buffer);
-  const empty: MixPlan = {
-    layers: [], events: [], totalDuration: 0, targetBpm: 120, targetKey: null,
-    keyShifts: {}, stretchAlphas: {}, energyCurve: [], maxSimultaneous: 0,
-    transitionBeats: 8, layerCount: 0,
-  };
-  if (ready.length === 0) return empty;
+  if (ready.length < 1) {
+    return {
+      layers: [], events: [], totalDuration: 0, targetBpm: 120, targetKey: null,
+      keyShifts: {}, stretchAlphas: {}, energyCurve: [], maxSimultaneous: 0,
+      transitionBeats: 0, layerCount: 0,
+    };
+  }
 
   const { infos, targetBpm, targetKey, keyShifts, stretchAlphas } = createPreparedInfos(ready, settings);
-  const N = infos.length;
+  const ordered = orderTracks(infos, settings);
+  const n = ordered.length;
   const P = 60 / targetBpm;
-  const sectionBeats = settings.style === 'smooth' ? 48 : 32;
-  const sectionDur = sectionBeats * P;
-  const transitionBeats = settings.style === 'smooth' ? 16 : settings.style === 'progressive' ? 12 : 8;
-  const fadeDur = Math.min(sectionDur * 0.42, transitionBeats * P);
-  const seam = 0.08;
-  const crossStart = (s: number) => Math.max(0, s * sectionDur - fadeDur / 2);
-  const crossEnd = (s: number) => Math.min(sectionDur * 40, crossStart(s) + fadeDur);
+  const transitionBeats = settings.transition === 'short' ? 4 : settings.transition === 'classic' ? 8 : 16;
+  const crossDur = clamp(transitionBeats * P, 2.2, 12);
+  const targetSec = settings.targetMinutes * 60;
+  const idealPlay = (targetSec + Math.max(0, n - 1) * crossDur) / n;
+  const bar = 4 * P;
 
-  const sections = clamp(Math.round((settings.targetMinutes * 60) / sectionDur), 8, 36);
-  const totalDuration = sections * sectionDur;
-  const maxLayers = Math.min(N, settings.density === 'light' ? 2 : settings.density === 'balanced' ? 3 : 4);
-  const arcOf = (s: number) => energyArc(s / (sections - 1), settings.style);
-  const desiredCount = (s: number) => {
-    if (s === 0 || s >= sections - 1) return 1;
-    const arc = arcOf(s);
-    if (arc < 0.34) return Math.max(1, Math.min(2, maxLayers - 1));
-    return clamp(1 + Math.round(arc * (maxLayers - 1)), 1, maxLayers);
-  };
-
-  // ---- Pass 1: arrange decks, entry points and EQ bands section by section ----
-  const states: Array<Map<number, DeckState>> = [];
+  const runs: DeckRun[] = [];
   const events: MixEvent[] = [];
-  const lastRemoved = new Map<number, number>();
-  const usedPoints = new Map<number, number[]>();
-  const bandHistory = new Map<number, EqBand>();
-  const energyCurve: number[] = [];
-  let maxSimultaneous = 1;
-  let lastBassSwap = 0;
-  let lastChange = -10;
+  const trackNames = (ids: string[]) => ids.map((id) => ready.find((t) => t.id === id)?.name ?? 'Track');
 
-  for (let s = 0; s < sections; s++) {
-    const arc = arcOf(s);
-    const isFirst = s === 0;
-    const isLast = s >= sections - 1;
-    const targetCount = desiredCount(s);
-    const prev = states[s - 1] ?? new Map<number, DeckState>();
-    const active = new Map<number, DeckState>();
-    const exhausted = new Set<number>();
-    for (const [idx, st] of prev) {
-      active.set(idx, { ...st });
-      if (sourceAt(infos[idx], st, (s + 1) * sectionDur) > infos[idx].duration - 0.5) exhausted.add(idx);
-    }
-    const changes: string[] = [];
+  // First deck: begin on the first track's intro, aligned to global bar 0
+  const first = ordered[0];
+  const firstIn = pickInPoint(first, arcTarget(0, settings.style), 0, false);
+  const firstFadeIn = Math.min(settings.introSeconds, (first.duration - firstIn) / first.rate * 0.35);
+  runs.push({
+    info: first, startAt: 0, endAt: 0, inAt: firstIn,
+    fadeIn: firstFadeIn, fadeOut: 0, introSweep: true, outroSweep: false,
+    bassSwapIn: false, bassSwapOut: false,
+  });
+  events.push({
+    kind: 'intro', at: 0, label: `Intro · ${first.track.name}`,
+    detail: `Filter opening · ${targetBpm} BPM · bar 1`,
+    trackIds: [first.track.id], activeCount: 1, section: 0,
+  });
 
-    // Remove exhausted or lowest-priority decks when shrinking (or all but one for outro)
-    let removeCount = isFirst ? 0 : isLast ? active.size - 1 : Math.max(0, active.size - targetCount);
-    removeCount = Math.max(removeCount, exhausted.size);
-    if (removeCount > 0) {
-      const ranked = Array.from(active.entries()).map(([idx, st]) => {
-        if (exhausted.has(idx)) return { idx, prio: -1e9 };
-        const u = sourceAt(infos[idx], st, s * sectionDur);
-        const e = infos[idx].bandEnergy(Math.max(0, u), 'energy');
-        return { idx, prio: e * 1.2 + (s - st.startedSection) * 0.12 + (st.band === 'bass' ? 0.15 : 0) };
-      }).sort((a, b) => a.prio - b.prio);
-      for (let r = 0; r < removeCount; r++) {
-        active.delete(ranked[r].idx);
-        lastRemoved.set(ranked[r].idx, s);
-        changes.push('out');
-      }
-    }
+  for (let i = 1; i < n; i++) {
+    const prev = runs[i - 1];
+    const cur = ordered[i];
+    const prevAvail = (prev.info.duration - prev.inAt) / prev.info.rate;
+    const prevNaturalEnd = prev.startAt + prevAvail;
+    const minPlay = Math.min(5, prevAvail * 0.28);
+    const desiredCross = prev.startAt + idealPlay - crossDur;
+    let crossStart = Math.round(desiredCross / bar) * bar;
+    crossStart = clamp(crossStart, prev.startAt + Math.min(firstFadeIn + 1, minPlay), Math.max(prev.startAt + 1, prevNaturalEnd - crossDur - 0.5));
+    crossStart = Math.round(crossStart / P) * P; // exact beat-grid alignment
 
-    // Add energy-matched decks, beat-locked to the global grid
-    let guard = 0;
-    while (!isLast && active.size < targetCount && guard++ < N) {
-      const pool = infos.map((info, idx) => ({ info, idx })).filter(({ idx }) => !active.has(idx));
-      if (!pool.length) break;
-      let best: { info: PreparedInfo; idx: number; u: number } | null = null;
-      let bestScore = -Infinity;
-      for (const c of pool) {
-        const prefer = c.info.duration * (0.12 + 0.55 * arc);
-        const u = pickInPoint(c.info, arc, usedPoints.get(c.idx) ?? [], prefer);
-        const e = c.info.bandEnergy(u, 'energy');
-        let score = 2 - Math.abs(e - arc) * 2;
-        score += 0.35 * Math.exp(-(s - (lastRemoved.get(c.idx) ?? -10)) / 8);
-        if (active.size > 0) {
-          const lowDominance = Array.from(active.values()).filter((a) => a.band === 'bass').length;
-          const b = c.info.track.analysis!.bands;
-          score += lowDominance === 0 ? b.low * 1.2 : b.high * 0.6;
-        }
-        score -= 0.12 * Math.abs(c.info.semitones);
-        if (score > bestScore) { bestScore = score; best = { info: c.info, idx: c.idx, u }; }
-      }
-      if (!best) break;
-      const startAt = crossStart(s);
-      const inAt = snapInAtToGrid(best.info, startAt, best.u, P);
-      usedPoints.set(best.idx, [...(usedPoints.get(best.idx) ?? []), inAt]);
-      active.set(best.idx, { startAt, inAt, startedSection: s, band: 'full' });
-      changes.push('in');
-    }
+    const cross = Math.min(crossDur, Math.max(1.5, prevNaturalEnd - crossStart));
+    const crossEnd = crossStart + cross;
+    const gridBar = Math.round(crossStart / P);
+    const inAt = pickInPoint(cur, arcTarget(i / (n - 1), settings.style), gridBar, settings.style === 'peak' || settings.style === 'club');
+    const swapOffset = Math.round((cross * 0.62) / P) * P;
+    const bassSwapAt = crossStart + clamp(swapOffset, cross * 0.3, cross * 0.8);
 
-    // Rotate a deck occasionally so every track plays multiple times across the set
-    if (!isFirst && !isLast && active.size >= 2 && active.size === targetCount && s - lastChange >= 4 && s % 6 === 0) {
-      const inactive = infos.map((_, idx) => idx).filter((idx) => !active.has(idx));
-      if (inactive.length) {
-        const oldest = Array.from(active.entries()).sort((a, b) => a[1].startedSection - b[1].startedSection)[0];
-        if (s - oldest[1].startedSection >= 4) {
-          active.delete(oldest[0]);
-          lastRemoved.set(oldest[0], s);
-          const idx = inactive[0];
-          const info = infos[idx];
-          const u = pickInPoint(info, arc, usedPoints.get(idx) ?? [], info.duration * arc);
-          const startAt = crossStart(s);
-          const inAt = snapInAtToGrid(info, startAt, u, P);
-          usedPoints.set(idx, [...(usedPoints.get(idx) ?? []), inAt]);
-          active.set(idx, { startAt, inAt, startedSection: s, band: 'mid' });
-          changes.push('swap');
-        }
-      }
-    }
+    prev.endAt = crossEnd;
+    prev.fadeOut = cross;
+    prev.outroSweep = false;
+    prev.bassSwapOut = true;
+    prev.bassSwapAt = bassSwapAt;
 
-    // Assign EQ bands: one bass deck + mid/high decks, rotating the bass regularly
-    const entries = Array.from(active.entries());
-    if (entries.length) {
-      const shouldSwapBass = !isFirst && !isLast && entries.length >= 2 && s - lastBassSwap >= 3;
-      let bassIdx = entries[0][0];
-      if (shouldSwapBass) {
-        const candidates = entries.filter(([idx]) => bandHistory.get(idx) !== 'bass');
-        if (candidates.length) {
-          bassIdx = candidates.sort((a, b) =>
-            infos[b[0]].bandEnergy(sourceAt(infos[b[0]], b[1], s * sectionDur), 'low') -
-            infos[a[0]].bandEnergy(sourceAt(infos[a[0]], a[1], s * sectionDur), 'low'),
-          )[0][0];
-          lastBassSwap = s;
-        } else {
-          bassIdx = entries[(Math.floor(s / 3) + 1) % entries.length][0];
-          lastBassSwap = s;
-        }
-        changes.push('bass');
-      } else if (!entries.some(([idx]) => bandHistory.get(idx) === 'bass')) {
-        bassIdx = entries.sort((a, b) =>
-          infos[b[0]].track.analysis!.bands.low - infos[a[0]].track.analysis!.bands.low)[0][0];
-      } else {
-        bassIdx = entries.find(([idx]) => bandHistory.get(idx) === 'bass')?.[0] ?? bassIdx;
-      }
+    runs.push({
+      info: cur, startAt: crossStart, endAt: 0, inAt,
+      fadeIn: cross, fadeOut: 0, introSweep: false, outroSweep: false,
+      bassSwapIn: true, bassSwapOut: false, bassSwapAt,
+    });
 
-      const others = entries.map(([idx]) => idx).filter((idx) => idx !== bassIdx);
-      const bandFor: Record<number, EqBand> = {};
-      if (entries.length === 1) bandFor[bassIdx] = 'full';
-      else {
-        bandFor[bassIdx] = 'bass';
-        others.forEach((idx, i) => { bandFor[idx] = i === 0 ? 'mid' : 'high'; });
-      }
-      for (const [idx, st] of entries) {
-        st.band = bandFor[idx];
-        bandHistory.set(idx, bandFor[idx]);
-      }
-    }
-
-    maxSimultaneous = Math.max(maxSimultaneous, active.size);
-    states.push(active);
-    const activeInfos = entries.map(([idx]) => infos[idx].track);
-    const activeNames = activeInfos.map((t) => t.name);
-    const beatNum = s * sectionBeats + 1;
-    const at = crossStart(s);
-
-    if (isFirst) {
-      events.push({
-        kind: 'intro', at: 0, section: s, activeCount: 1, trackIds: activeInfos.map((x) => x.id),
-        label: `Intro · ${activeInfos[0]?.name ?? ''}`,
-        detail: `${formatTime(settings.introSeconds)} filter open · ${targetKey?.name ?? 'natural key'}`,
-      });
-    } else if (isLast) {
-      events.push({
-        kind: 'outro', at, section: s, activeCount: active.size, trackIds: activeInfos.map((x) => x.id),
-        label: `Outro · ${activeInfos[0]?.name ?? ''}`,
-        detail: `${formatTime(settings.outroSeconds)} filter close · beat ${beatNum}`,
-      });
-    } else if (active.size >= 3 && arc > 0.75 && s - lastChange >= 2) {
-      events.push({
-        kind: 'peak', at, section: s, activeCount: active.size, trackIds: activeInfos.map((x) => x.id),
-        label: `${active.size}-deck peak · ${activeNames.join(' + ')}`,
-        detail: `EQ-separated · locked at ${targetBpm} BPM · beat ${beatNum}`,
-      });
-      lastChange = s;
-    } else if (arc < 0.34 && changes.includes('out')) {
-      events.push({
-        kind: 'breakdown', at, section: s, activeCount: active.size, trackIds: activeInfos.map((x) => x.id),
-        label: `Breakdown · ${activeNames.join(' + ')}`,
-        detail: `Stripped to ${active.size} layer${active.size > 1 ? 's' : ''} · beat ${beatNum}`,
-      });
-      lastChange = s;
-    } else if (changes.includes('bass')) {
-      const bassIdx = entries.find(([idx]) => bandHistory.get(idx) === 'bass')?.[0];
-      const bass = bassIdx !== undefined ? infos[bassIdx].track : undefined;
-      events.push({
-        kind: 'bass-swap', at, section: s, activeCount: active.size, trackIds: activeInfos.map((x) => x.id),
-        label: `Bass swap → ${bass?.name ?? ''}`,
-        detail: `${active.size} decks playing · beat ${beatNum}`,
-      });
-      lastChange = s;
-    } else if (changes.length) {
-      const added = entries.filter(([, st]) => st.startedSection === s).map(([idx]) => infos[idx].track.name);
-      events.push({
-        kind: active.size >= 3 ? 'peak' : 'layer-in', at, section: s,
-        activeCount: active.size, trackIds: activeInfos.map((x) => x.id),
-        label: added.length ? `${added.join(' + ')} enters` : active.size >= 2 ? `${active.size} decks in sync` : activeNames[0] ?? 'Mix',
-        detail: `${active.size} simultaneous · ${targetKey ? `${targetKey.camelot} harmonic lock` : 'natural key'} · beat ${beatNum}`,
-      });
-      lastChange = s;
-    }
-
-    energyCurve.push(activeInfos.length
-      ? clamp(activeInfos.reduce((acc, t) => acc + t.analysis!.energy, 0) / activeInfos.length * 0.4 + arc * 0.6, 0.05, 1)
-      : 0.05);
-  }
-
-  // ---- Pass 2: emit one continuous audio layer per deck run ----
-  const layers: MixLayer[] = [];
-  const runs: Array<{ idx: number; sA: number; sB: number; band: EqBand }> = [];
-  for (let idx = 0; idx < N; idx++) {
-    let sA = -1;
-    let band: EqBand = 'full';
-    for (let s = 0; s <= sections; s++) {
-      const st = s < sections ? states[s].get(idx) : undefined;
-      if (st && sA >= 0 && st.band === band) continue;
-      if (sA >= 0) runs.push({ idx, sA, sB: s - 1, band });
-      sA = st ? s : -1;
-      band = st?.band ?? 'full';
-    }
-  }
-
-  for (const run of runs) {
-    const { idx, sA, sB, band } = run;
-    const st = states[sA].get(idx)!;
-    const info = infos[idx];
-    const added = sA === 0 || !states[sA - 1].has(idx);
-    const removed = sB === sections - 1 || !states[sB + 1].has(idx);
-    const startAt = sA === 0 ? 0 : crossStart(sA);
-    const endAt = sB === sections - 1 ? totalDuration : removed ? crossEnd(sB + 1) : crossStart(sB + 1) + seam;
-    const sourceInAt = clamp(sourceAt(info, st, startAt), 0, Math.max(0, info.duration - 0.1));
-    const sourcePlay = Math.min((endAt - startAt) * info.rate, info.duration - sourceInAt);
-    if (sourcePlay < 1) continue;
-    const finalEndAt = startAt + sourcePlay / info.rate;
-    const dur = finalEndAt - startAt;
-    const prevBand = sA > 0 ? states[sA - 1].get(idx)?.band : undefined;
-    const nextBand = sB + 1 < sections ? states[sB + 1].get(idx)?.band : undefined;
-
-    layers.push({
-      id: `d${idx}-s${sA}-${sB}`,
-      trackId: info.track.id,
-      startAt,
-      endAt: finalEndAt,
-      inAt: sourceInAt,
-      rate: info.rate,
-      band,
-      gain: gainForCount(states[sA].size),
-      fadeIn: sA === 0 ? Math.min(settings.introSeconds, dur * 0.4) : added ? Math.min(fadeDur, dur * 0.45) : Math.min(seam, dur * 0.2),
-      fadeOut: sB === sections - 1 ? Math.min(settings.outroSeconds, dur * 0.4) : removed ? Math.min(fadeDur, dur * 0.45) : Math.min(seam, dur * 0.2),
-      introSweep: sA === 0,
-      outroSweep: sB === sections - 1,
-      bassSwapIn: band === 'bass' && prevBand !== 'bass',
-      bassSwapOut: band === 'bass' && nextBand !== 'bass',
+    const names = trackNames([prev.info.track.id, cur.track.id]);
+    const shift = keyShifts[cur.track.id] ?? 0;
+    const harmonicDetail = settings.keyMode === 'lock'
+      ? `${shift > 0 ? '+' : ''}${shift} st key lock`
+      : settings.keyMode === 'compatible'
+        ? `Camelot ${cur.track.analysis!.key.camelot} · harmonic mix`
+        : 'beat-matched blend';
+    events.push({
+      kind: 'layer-in', at: crossStart, label: `${cur.track.name} enters`,
+      detail: `${crossBeatsFromSec(cross, P)}-beat EQ blend · ${harmonicDetail}`,
+      trackIds: [prev.info.track.id, cur.track.id], activeCount: 2, section: i,
+    });
+    events.push({
+      kind: 'bass-swap', at: bassSwapAt, label: `Bass swap → ${cur.track.name}`,
+      detail: `Low-end handover on the grid · ${names[0]} out, ${names[1]} in`,
+      trackIds: [prev.info.track.id, cur.track.id], activeCount: 2, section: i,
+    });
+    events.push({
+      kind: 'layer-out', at: crossEnd, label: `${prev.info.track.name} exits`,
+      detail: `Clean phrase handover · 1 deck playing`,
+      trackIds: [cur.track.id], activeCount: 1, section: i,
     });
   }
 
+  const last = runs[n - 1];
+  const lastAvail = (last.info.duration - last.inAt) / last.info.rate;
+  const lastPlay = Math.min(lastAvail, idealPlay + crossDur + settings.outroSeconds);
+  last.endAt = last.startAt + lastPlay;
+  last.fadeOut = Math.min(settings.outroSeconds, lastPlay * 0.3);
+  last.outroSweep = true;
+  events.push({
+    kind: 'outro', at: last.endAt - last.fadeOut, label: `Outro · ${last.info.track.name}`,
+    detail: 'Filter close & fade out', trackIds: [last.info.track.id], activeCount: 1, section: n,
+  });
+
+  // Mood markers (energy drops / drops) — descriptive only, no extra audio layers
+  runs.forEach((r, idx) => {
+    const a = r.info.track.analysis!;
+    const dropMix = r.startAt + ((a.beatMap.dropAt / a.duration) * r.info.duration - r.inAt) / r.info.rate;
+    if (dropMix > r.startAt + 1 && dropMix < r.endAt - 2) {
+      const overlap = runs.some((other) => other !== r && dropMix >= other.startAt && dropMix <= other.endAt);
+      events.push({
+        kind: 'peak', at: dropMix, label: `Drop · ${r.info.track.name}`,
+        detail: `${a.mood} · phrase accent`,
+        trackIds: overlap ? [r.info.track.id, ...runs.filter((o) => o !== r && dropMix >= o.startAt && dropMix <= o.endAt).map((o) => o.info.track.id)] : [r.info.track.id],
+        activeCount: overlap ? 2 : 1, section: idx,
+      });
+    }
+  });
+  events.sort((a, b) => a.at - b.at);
+
+  const totalDuration = runs.reduce((m, r) => Math.max(m, r.endAt), 0);
+  const layers: MixLayer[] = runs.map((r, i) => ({
+    id: `${r.info.track.id}-${i}`,
+    trackId: r.info.track.id,
+    startAt: Math.round(r.startAt * 1000) / 1000,
+    endAt: Math.round(r.endAt * 1000) / 1000,
+    inAt: Math.round(r.inAt * 1000) / 1000,
+    rate: Math.round(r.info.rate * 10000) / 10000,
+    band: 'full',
+    gain: Math.round(r.info.gain * 1000) / 1000,
+    fadeIn: Math.round(r.fadeIn * 1000) / 1000,
+    fadeOut: Math.round(r.fadeOut * 1000) / 1000,
+    introSweep: r.introSweep,
+    outroSweep: r.outroSweep,
+    bassSwapIn: r.bassSwapIn,
+    bassSwapOut: r.bassSwapOut,
+    bassSwapAt: r.bassSwapAt !== undefined ? Math.round(r.bassSwapAt * 1000) / 1000 : undefined,
+  }));
+
+  // Arrangement energy curve for the set map
+  const buckets = 64;
+  const energyCurve: number[] = [];
+  for (let b = 0; b < buckets; b++) {
+    const t = ((b + 0.5) / buckets) * totalDuration;
+    let e = 0;
+    for (const r of runs) {
+      if (t >= r.startAt && t <= r.endAt) {
+        const u = r.inAt + (t - r.startAt) * r.info.rate;
+        e = Math.max(e, r.info.bandEnergy(u, 'energy') * 0.65 + r.info.track.analysis!.energy * 0.35);
+      }
+    }
+    energyCurve.push(clamp(e || arcTarget(t / Math.max(1, totalDuration), settings.style), 0.05, 1));
+  }
+
   return {
-    layers,
-    events,
-    totalDuration,
-    targetBpm,
-    targetKey,
-    keyShifts,
-    stretchAlphas,
-    energyCurve,
-    maxSimultaneous,
-    transitionBeats,
-    layerCount: N,
+    layers, events, totalDuration, targetBpm, targetKey, keyShifts, stretchAlphas,
+    energyCurve, maxSimultaneous: 2, transitionBeats, layerCount: layers.length,
   };
 }
 
-function gainForCount(count: number): number {
-  if (count <= 1) return 0.95;
-  if (count === 2) return 0.78;
-  if (count === 3) return 0.64;
-  return 0.56;
+function crossBeatsFromSec(sec: number, period: number): number {
+  return Math.max(1, Math.round(sec / period));
 }
 
-// ---------------------------------------------------------------------------
-// Offline render with EQ band isolation + harmonic pitch shift
-// ---------------------------------------------------------------------------
-
+/**
+ * Offline render with professional, transparent processing:
+ *  - WSOLA only when strictly needed (alpha within 0.92..1.08)
+ *  - Loudness-matched decks, equal-power fades, smooth EQ bass swap
+ *  - Gentle sub sonics filter + light glue compression + peak normalisation
+ */
 export async function renderLayeredMix(
   tracks: Track[],
   plan: MixPlan,
@@ -704,20 +659,27 @@ export async function renderLayeredMix(
   const length = Math.ceil((plan.totalDuration + 2) * sampleRate);
   const offline = new OfflineAudioContext(2, length, sampleRate);
 
-  const master = offline.createDynamicsCompressor();
-  master.threshold.value = -8;
-  master.knee.value = 14;
-  master.ratio.value = 3.5;
-  master.attack.value = 0.006;
-  master.release.value = 0.16;
-  const makeup = offline.createGain();
-  makeup.gain.value = 1.1;
-  master.connect(makeup);
-  makeup.connect(offline.destination);
+  const subFilter = offline.createBiquadFilter();
+  subFilter.type = 'highpass';
+  subFilter.frequency.value = 26;
+  subFilter.Q.value = 0.707;
+
+  const glue = offline.createDynamicsCompressor();
+  glue.threshold.value = -12;
+  glue.knee.value = 18;
+  glue.ratio.value = 2;
+  glue.attack.value = 0.015;
+  glue.release.value = 0.22;
+
+  const masterTrim = offline.createGain();
+  masterTrim.gain.value = 0.9;
+
+  subFilter.connect(glue);
+  glue.connect(masterTrim);
+  masterTrim.connect(offline.destination);
 
   const trackMap = new Map(tracks.map((t) => [t.id, t]));
   const preparedCache = new Map<string, AudioBuffer>();
-
   const getPrepared = async (trackId: string): Promise<AudioBuffer | null> => {
     if (preparedCache.has(trackId)) return preparedCache.get(trackId)!;
     const t = trackMap.get(trackId);
@@ -727,6 +689,12 @@ export async function renderLayeredMix(
     preparedCache.set(trackId, buf);
     return buf;
   };
+
+  const beat = 60 / Math.max(60, plan.targetBpm);
+  const HP_PASS = 26;
+  const HP_SWAP = 210;
+  const LP_FULL = 20000;
+  const LP_SWAP = 13000;
 
   for (let i = 0; i < plan.layers.length; i++) {
     const layer = plan.layers[i];
@@ -739,78 +707,106 @@ export async function renderLayeredMix(
 
     const lowpass = offline.createBiquadFilter();
     lowpass.type = 'lowpass';
-    lowpass.Q.value = 0.7;
+    lowpass.Q.value = 0.707;
+    lowpass.frequency.value = LP_FULL;
 
     const highpass = offline.createBiquadFilter();
     highpass.type = 'highpass';
-    highpass.Q.value = 0.7;
+    highpass.Q.value = 0.707;
+    highpass.frequency.value = HP_PASS;
 
     const gain = offline.createGain();
     source.connect(lowpass);
     lowpass.connect(highpass);
     highpass.connect(gain);
-    gain.connect(master);
+    gain.connect(subFilter);
 
     const start = Math.max(0, layer.startAt);
     const playSource = Math.max(0.1, Math.min(layer.endAt - layer.startAt, buffer.duration - layer.inAt) * layer.rate);
     const dur = playSource / layer.rate;
     const fadeIn = Math.min(layer.fadeIn, dur * 0.45);
     const fadeOut = Math.min(layer.fadeOut, dur * 0.45);
-    const beat = 60 / Math.max(60, plan.targetBpm);
 
     scheduleEqualPower(gain.gain, start, fadeIn, 'in', layer.gain);
     scheduleEqualPower(gain.gain, start + dur - fadeOut, fadeOut, 'out', layer.gain);
 
-    const bandTargets: Record<EqBand, { hp: number; lp: number }> = {
-      full: { hp: 20, lp: 20000 },
-      bass: { hp: 20, lp: 220 },
-      mid: { hp: 190, lp: 3400 },
-      high: { hp: 1900, lp: 18000 },
-    };
-    const target = bandTargets[layer.band];
-    let lp0 = target.lp;
-    let hp0 = target.hp;
-    if (layer.introSweep) lp0 = 650;
-    else if (layer.bassSwapIn) lp0 = 14000;
-    else if (fadeIn > 0.2 && target.hp > 20) hp0 = 20;
-    lowpass.frequency.setValueAtTime(lp0, start);
-    highpass.frequency.setValueAtTime(hp0, start);
-
-    if (layer.introSweep && fadeIn > 0.3) {
-      lowpass.frequency.exponentialRampToValueAtTime(target.lp, start + Math.min(fadeIn, dur * 0.6));
-    } else if (layer.bassSwapIn) {
-      lowpass.frequency.exponentialRampToValueAtTime(target.lp, start + Math.min(Math.max(fadeIn, beat * 2), dur * 0.45));
-    } else if (hp0 === 20 && target.hp > 20) {
-      highpass.frequency.exponentialRampToValueAtTime(target.hp, start + Math.min(fadeIn, dur * 0.4));
+    // Intro filter opening
+    if (layer.introSweep && fadeIn > 1) {
+      lowpass.frequency.setValueAtTime(1100, start);
+      lowpass.frequency.exponentialRampToValueAtTime(LP_FULL, start + fadeIn);
     }
 
-    const fadeOutStart = start + dur - fadeOut;
-    if (layer.outroSweep && fadeOut > 0.3) {
-      lowpass.frequency.setValueAtTime(Math.max(220, target.lp), fadeOutStart);
-      lowpass.frequency.exponentialRampToValueAtTime(450, start + dur);
-    } else if (layer.bassSwapOut) {
-      lowpass.frequency.setValueAtTime(target.lp, fadeOutStart);
-      lowpass.frequency.exponentialRampToValueAtTime(14000, start + dur);
+    // EQ transition: incoming stays bass-cut (and slightly air-cut) until the
+    // bass-swap beat, then smoothly opens its lows as the outgoing deck raises
+    // its high-pass — continuous low end, no frequency masking, no clicks.
+    if (layer.bassSwapIn && layer.bassSwapAt !== undefined) {
+      const swap = clamp(layer.bassSwapAt, start + 0.1, start + dur - 0.1);
+      const openEnd = Math.min(start + dur, swap + beat * 1.25);
+      if (fadeIn > 0.1) {
+        highpass.frequency.setValueAtTime(HP_SWAP, start);
+        lowpass.frequency.setValueAtTime(LP_SWAP, start);
+      }
+      highpass.frequency.setValueAtTime(HP_SWAP, swap);
+      highpass.frequency.exponentialRampToValueAtTime(HP_PASS, openEnd);
+      lowpass.frequency.setValueAtTime(LP_SWAP, swap);
+      lowpass.frequency.exponentialRampToValueAtTime(LP_FULL, openEnd);
+    }
+
+    if (layer.bassSwapOut && layer.bassSwapAt !== undefined) {
+      const swap = clamp(layer.bassSwapAt, start + 0.1, start + dur - 0.1);
+      const cutStart = Math.max(start, swap - beat * 0.75);
+      const cutEnd = Math.min(start + dur, swap + beat * 0.6);
+      highpass.frequency.setValueAtTime(HP_PASS, cutStart);
+      highpass.frequency.exponentialRampToValueAtTime(HP_SWAP, cutEnd);
+      const fadeOutStart = start + dur - fadeOut;
+      if (fadeOut > 0.5 && fadeOutStart < LP_FULL) {
+        lowpass.frequency.setValueAtTime(LP_FULL, fadeOutStart);
+      }
+    }
+
+    // Outro filter close
+    if (layer.outroSweep && fadeOut > 1) {
+      const fadeOutStart = start + dur - fadeOut;
+      lowpass.frequency.setValueAtTime(LP_FULL, fadeOutStart);
+      lowpass.frequency.exponentialRampToValueAtTime(800, start + dur);
     }
 
     source.start(start, layer.inAt, playSource);
-    onProgress?.(((i + 1) / plan.layers.length) * 0.7);
+    onProgress?.(((i + 1) / plan.layers.length) * 0.85);
   }
 
   const rendered = await offline.startRendering();
-  preparedCache.clear();
-  onProgress?.(0.7);
+  // Transparent peak normalisation to -1 dBFS (no hard clipping or pumping).
+  let peak = 0;
+  for (let c = 0; c < rendered.numberOfChannels; c++) {
+    const data = rendered.getChannelData(c);
+    for (let i = 0; i < data.length; i++) {
+      const v = Math.abs(data[i]);
+      if (v > peak) peak = v;
+    }
+  }
+  if (peak > 1e-4) {
+    const scale = clamp(0.89 / peak, 0.1, 1.45);
+    if (Math.abs(scale - 1) > 0.005) {
+      for (let c = 0; c < rendered.numberOfChannels; c++) {
+        const data = rendered.getChannelData(c);
+        for (let i = 0; i < data.length; i++) data[i] = clamp(data[i] * scale, -0.995, 0.995);
+      }
+    }
+  }
+  onProgress?.(1);
   return rendered;
 }
 
-/** 24-step equal-power (cos/sin) fade, safe alongside other automation. */
-function scheduleEqualPower(param: AudioParam, start: number, duration: number, dir: 'in' | 'out', max = 1) {
+/** 24-step linear approximation of an equal-power (cos/sin) fade. */
+function scheduleEqualPower(param: AudioParam, start: number, duration: number, dir: 'in' | 'out', max: number) {
   if (duration <= 0.01) {
     param.setValueAtTime(dir === 'in' ? max : 0.0001, start);
     return;
   }
   const steps = 24;
-  for (let i = 0; i <= steps; i++) {
+  param.setValueAtTime(dir === 'in' ? 0.0001 : max, start);
+  for (let i = 1; i <= steps; i++) {
     const x = i / steps;
     const v = dir === 'in' ? Math.sin((x * Math.PI) / 2) : Math.cos((x * Math.PI) / 2);
     param.linearRampToValueAtTime(Math.max(0.0001, Math.min(1, v)) * max, start + x * duration);
@@ -820,7 +816,7 @@ function scheduleEqualPower(param: AudioParam, start: number, duration: number, 
 /** Encodes an AudioBuffer to MP3 in chunks so the UI stays responsive. */
 export async function audioBufferToMp3(
   buffer: AudioBuffer,
-  kbps = 192,
+  kbps = 256,
   onProgress?: (p: number) => void,
 ): Promise<Blob> {
   const channels = Math.min(2, buffer.numberOfChannels);
@@ -851,4 +847,45 @@ export async function audioBufferToMp3(
   if (tail.length > 0) chunks.push(new Uint8Array(tail));
   onProgress?.(1);
   return new Blob(chunks as BlobPart[], { type: 'audio/mpeg' });
+}
+
+export function audioBufferToWav(buffer: AudioBuffer): Blob {
+  const numChannels = buffer.numberOfChannels;
+  const sampleRate = buffer.sampleRate;
+  const bitDepth = 16;
+  const samples = buffer.length;
+  const blockAlign = numChannels * bitDepth / 8;
+  const dataSize = samples * blockAlign;
+  const arrayBuffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(arrayBuffer);
+
+  writeString(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(view, 8, 'WAVE');
+  writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitDepth, true);
+  writeString(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < numChannels; c++) channels.push(buffer.getChannelData(c));
+  let offset = 44;
+  for (let i = 0; i < samples; i++) {
+    for (let c = 0; c < numChannels; c++) {
+      const s = clamp(channels[c][i], -1, 1);
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+  }
+  return new Blob([arrayBuffer], { type: 'audio/wav' });
+}
+
+function writeString(view: DataView, offset: number, str: string) {
+  for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
 }

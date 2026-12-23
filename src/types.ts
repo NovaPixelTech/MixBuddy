@@ -36,13 +36,16 @@ export type Track = {
 };
 
 export type MixStyle = 'club' | 'progressive' | 'harmonic' | 'peak' | 'smooth';
-export type KeyMode = 'auto' | 'first' | 'off';
-export type LayerDensity = 'light' | 'balanced' | 'full';
+/** compatible = Camelot-wheel harmonic ordering with no pitch artefacts;
+ *  lock = transpose all decks to a common key (±2 semitones max);
+ *  off = energy/BPM arc only. */
+export type KeyMode = 'compatible' | 'lock' | 'off';
+export type TransitionLength = 'short' | 'classic' | 'extended';
 
 export type MixSettings = {
   style: MixStyle;
   keyMode: KeyMode;
-  density: LayerDensity;
+  transition: TransitionLength;
   targetMinutes: number;
   introSeconds: number;
   outroSeconds: number;
@@ -50,21 +53,25 @@ export type MixSettings = {
 
 export type EqBand = 'full' | 'bass' | 'mid' | 'high';
 
+/** One continuous deck run on the global beat grid. Only two decks ever
+ *  overlap, and only for the duration of a phrase-aligned EQ transition. */
 export type MixLayer = {
   id: string;
   trackId: string;
-  startAt: number; // mix seconds
-  endAt: number; // mix seconds
-  inAt: number; // seconds into the prepared (stretched) track
-  rate: number; // playbackRate = pitch transposition factor
+  startAt: number;
+  endAt: number;
+  inAt: number; // seconds into the prepared (stretched) buffer
+  rate: number; // playbackRate (tempo/pitch lock)
   band: EqBand;
-  gain: number;
+  gain: number; // loudness-normalised deck gain
   fadeIn: number;
   fadeOut: number;
   introSweep: boolean;
   outroSweep: boolean;
   bassSwapIn: boolean;
   bassSwapOut: boolean;
+  /** Mix time where the incoming deck takes over the bass from the outgoing deck. */
+  bassSwapAt?: number;
 };
 
 export type MixEventKind = 'intro' | 'layer-in' | 'layer-out' | 'bass-swap' | 'peak' | 'breakdown' | 'outro';

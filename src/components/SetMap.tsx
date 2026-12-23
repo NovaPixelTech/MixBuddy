@@ -44,12 +44,12 @@ export function SetMap({ plan, playhead }: Props) {
     <div className="setmap">
       <div className="setmap-head">
         <div>
-          <p className="setmap-eyebrow">Beatmap · harmonic lock · multi-deck arrangement</p>
+          <p className="setmap-eyebrow">Beatmap · harmonic match · 2-deck phrasing</p>
           <h3 className="setmap-title">Your set, mapped out</h3>
         </div>
         <div className="setmap-legend">
           <span><i className="dot-intro" /> Intro</span>
-          <span><i className="dot-blend" /> Layer / bass swap</span>
+          <span><i className="dot-blend" /> EQ blend / bass swap</span>
           <span><i className="dot-peak" /> Peak / 3+ decks</span>
           <span><i className="dot-outro" /> Outro</span>
         </div>
@@ -103,7 +103,7 @@ export function SetMap({ plan, playhead }: Props) {
         })}
       </div>
       <p className="setmap-footnote">
-        {namesCount(plan)} · up to {plan.maxSimultaneous} tracks playing together on one beat grid
+        {namesCount(plan)} · max {plan.maxSimultaneous} decks overlapping at once, during short transitions only
       </p>
     </div>
   );
