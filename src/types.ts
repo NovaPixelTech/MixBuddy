@@ -35,16 +35,11 @@ export type Track = {
   artHue: number;
 };
 
-export type MixStyle = 'club' | 'progressive' | 'harmonic' | 'peak' | 'smooth';
-/** compatible = Camelot-wheel harmonic ordering with no pitch artefacts;
- *  off = energy/BPM arc only. Key transposition is intentionally not used
- *  because WSOLA time-stretch artefacts badly degrade audio quality. */
-export type KeyMode = 'compatible' | 'off';
+export type MixStyle = 'club' | 'progressive' | 'peak' | 'smooth';
 export type TransitionLength = 'short' | 'classic' | 'extended';
 
 export type MixSettings = {
   style: MixStyle;
-  keyMode: KeyMode;
   transition: TransitionLength;
   targetMinutes: number;
   introSeconds: number;

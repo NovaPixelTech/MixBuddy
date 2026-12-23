@@ -220,8 +220,9 @@ function estimateBpmFromEnergy(mono: Float32Array, sampleRate: number): number {
 // ---------------------------------------------------------------------------
 // Pro DJ mix planner
 // Professional, deterministic 2-deck phrasing:
-//  * Camelot-wheel harmonic ordering (no pitch/key resampling, to keep audio pristine)
-//  * One shared beat grid, bar-aligned entry points, tiny pitch-fader corrections
+//  * Tracks are sequenced by tempo continuity and the style's energy arc;
+//    they play at their original key (no pitch/key resampling)
+//  * One shared beat grid, bar-aligned entry points
 //  * Short transitions only (4–16 beats) with equal-power crossfades and
 //    smooth EQ bass swaps — never stacked full-spectrum tracks
 //  * Per-track loudness matching and transparent mastering
@@ -230,7 +231,7 @@ type PreparedInfo = {
   track: Track;
   alpha: number; // WSOLA tempo factor (1 = untouched audio)
   rate: number; // playbackRate
-  semitones: number; // intended harmonic transposition
+  semitones: number; // always 0 (no key transposition)
   duration: number; // prepared buffer duration
   u0: number; // first beat in prepared buffer time
   pu: number; // beat period in prepared buffer time
@@ -255,25 +256,6 @@ type DeckRun = {
 function median(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)] ?? 120;
-}
-
-/** Distance on the Camelot wheel: 0 = same key, 0.25 = relative major/minor,
- *  0.6 = ±1 Camelot step (perfect harmonic mix), higher = increasingly distant. */
-function camelotDistance(a: MusicalKey, b: MusicalKey): number {
-  const pa = parseCamelot(a.camelot);
-  const pb = parseCamelot(b.camelot);
-  if (!pa || !pb) return 2.5;
-  let steps = Math.abs(pa.num - pb.num);
-  steps = Math.min(steps, 12 - steps);
-  if (steps === 0) return pa.letter === pb.letter ? 0 : 0.25;
-  if (steps === 1) return pa.letter === pb.letter ? 0.55 : 1.35;
-  if (steps === 2) return pa.letter === pb.letter ? 1.3 : 2.1;
-  return 2.4 + steps * 0.35;
-}
-
-function parseCamelot(c: string): { num: number; letter: string } | null {
-  const m = /^(\d{1,2})([AB])$/.exec(c.trim());
-  return m ? { num: Number(m[1]), letter: m[2] } : null;
 }
 
 function loudnessGain(buffer: AudioBuffer | undefined): number {
@@ -309,7 +291,7 @@ function createPreparedInfos(ready: Track[]): {
 } {
   // Key transposition is intentionally not applied: WSOLA time-stretch at the
   // required alpha produced vocoder-like artifacts and badly degraded audio.
-  // Harmonic matching is done through Camelot ordering instead (orderTracks).
+  // Tracks play at their original key; ordering uses tempo + energy arc only.
   const targetKey = null;
   const ALPHA_MIN = 0.94;
   const ALPHA_MAX = 1.06;
@@ -376,8 +358,6 @@ function arcTarget(pos: number, style: MixSettings['style']): number {
       const base = 0.2 + 0.75 * Math.pow(p, 1.3);
       return clamp(base - 0.35 * Math.exp(-Math.pow((p - 0.45) / 0.11, 2)), 0.15, 1);
     }
-    case 'harmonic':
-      return clamp(0.42 + 0.3 * Math.sin(p * Math.PI), 0.25, 1);
     case 'smooth':
       return clamp(0.3 + 0.35 * Math.sin(p * Math.PI), 0.2, 0.8);
     case 'club':
@@ -394,9 +374,7 @@ function orderTracks(infos: PreparedInfo[], settings: MixSettings): PreparedInfo
   const n = infos.length;
   if (n <= 2) return infos;
   const costEdge = (a: PreparedInfo, b: PreparedInfo) => {
-    const harm = settings.keyMode === 'off'
-      ? 0
-      : camelotDistance(a.track.analysis!.key, b.track.analysis!.key);
+    const harm = 0; // no harmonic ordering: audio must stay at original keys
     const tempo = Math.abs(a.track.analysis!.bpm - b.track.analysis!.bpm) / 7;
     const mood = Math.abs(a.track.analysis!.brightness - b.track.analysis!.brightness) * 0.45;
     return harm * 1.35 + tempo + mood;
@@ -526,9 +504,7 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
     });
 
     const names = trackNames([prev.info.track.id, cur.track.id]);
-    const harmonicDetail = settings.keyMode === 'compatible'
-      ? `Camelot ${cur.track.analysis!.key.camelot} · harmonic mix`
-      : 'beat-matched blend';
+    const harmonicDetail = 'beat-matched blend';
     events.push({
       kind: 'layer-in', at: crossStart, label: `${cur.track.name} enters`,
       detail: `${crossBeatsFromSec(cross, P)}-beat EQ blend · ${harmonicDetail}`,

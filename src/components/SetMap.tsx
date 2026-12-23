@@ -44,7 +44,7 @@ export function SetMap({ plan, playhead }: Props) {
     <div className="setmap">
       <div className="setmap-head">
         <div>
-          <p className="setmap-eyebrow">Beatmap · harmonic match · 2-deck phrasing</p>
+          <p className="setmap-eyebrow">Beatmap · 2-deck phrasing</p>
           <h3 className="setmap-title">Your set, mapped out</h3>
         </div>
         <div className="setmap-legend">

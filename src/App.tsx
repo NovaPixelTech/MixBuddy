@@ -18,7 +18,6 @@ const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
 const DEFAULT_SETTINGS: MixSettings = {
   style: 'club',
-  keyMode: 'compatible',
   transition: 'classic',
   targetMinutes: 8,
   introSeconds: 8,
@@ -28,7 +27,6 @@ const DEFAULT_SETTINGS: MixSettings = {
 const STYLES = [
   { id: 'club', name: 'Club', desc: 'Energy arc + bass swaps' },
   { id: 'progressive', name: 'Progressive', desc: 'Slow build & breakdown' },
-  { id: 'harmonic', name: 'Harmonic', desc: 'Scale-locked flow' },
   { id: 'peak', name: 'Peak Time', desc: 'High drive, fast blends' },
   { id: 'smooth', name: 'Smooth', desc: 'Gentle extended blends' },
 ] as const;
@@ -266,7 +264,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy detects every beat, drop and musical key, sequences tracks by Camelot harmony, then beatmatches them with phrase-aligned short overlaps, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
+            MixBuddy detects every beat, drop and musical key, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phrase-aligned short overlaps, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -422,24 +420,6 @@ function App() {
 
               <div className="field-row-2">
                 <label className="field">
-                  <span className="field-label">Harmonic mixing</span>
-                  <div className="mini-pills">
-                    {([
-                      ['compatible', 'Camelot match'],
-                      ['off', 'Off'],
-                    ] as const).map(([id, name]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        className={`mini-pill ${settings.keyMode === id ? 'active' : ''}`}
-                        onClick={() => setSettings((p) => ({ ...p, keyMode: id }))}
-                      >
-                        {name}
-                      </button>
-                    ))}
-                  </div>
-                </label>
-                <label className="field">
                   <span className="field-label">Transition length</span>
                   <div className="mini-pills">
                     {([
@@ -545,7 +525,7 @@ function App() {
               <h2 className="panel-title">The final set</h2>
               <p className="panel-sub">
                 {plan
-                  ? `${plan.layerCount} tracks · ${plan.events.length} mix cues · ${plan.transitionBeats}-beat EQ transitions · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · ${plan.targetKey ? `${plan.targetKey.name} / ${plan.targetKey.camelot}` : 'Camelot harmonic match'}`
+                  ? `${plan.layerCount} tracks · ${plan.events.length} mix cues · ${plan.transitionBeats}-beat EQ transitions · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · natural key`
                   : 'Your generated mix will appear here.'}
               </p>
             </div>
