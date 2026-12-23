@@ -50,7 +50,7 @@ export function SetMap({ plan, playhead }: Props) {
         <div className="setmap-legend">
           <span><i className="dot-intro" /> Intro</span>
           <span><i className="dot-blend" /> EQ blend / bass swap</span>
-          <span><i className="dot-peak" /> Peak / 3+ decks</span>
+          <span><i className="dot-peak" /> Peak / drops</span>
           <span><i className="dot-outro" /> Outro</span>
         </div>
       </div>
