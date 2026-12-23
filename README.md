@@ -19,7 +19,7 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 
 ## Tech stack
 
-React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`), `music-tempo` for tempo induction, a module Web Worker running WSOLA only when the library's tempo spread requires it (kept well under ±4% so no time-stretch artefacts degrade audio), and `@breezystack/lamejs` for MP3 mastering.
+React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`), `music-tempo` for tempo induction, and `@breezystack/lamejs` for MP3 mastering. No time-stretch (WSOLA) is used, so audio stays pristine; tempo matching uses subtle pitch-fader playbackRate corrections only.
 
 ## Run locally
 

@@ -9,7 +9,6 @@ import type {
   TrackAnalysis,
 } from '../types';
 import { detectKeyAndBands } from './key';
-import { stretchBuffer } from './stretch';
 
 export function uid(): string {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -228,8 +227,7 @@ function estimateBpmFromEnergy(mono: Float32Array, sampleRate: number): number {
 // ---------------------------------------------------------------------------
 type PreparedInfo = {
   track: Track;
-  alpha: number; // WSOLA tempo factor (1 = untouched audio)
-  rate: number; // playbackRate
+  rate: number; // playbackRate (pitch-fader tempo sync)
   semitones: number; // always 0 (no key transposition)
   duration: number; // prepared buffer duration
   u0: number; // first beat in prepared buffer time
@@ -277,52 +275,33 @@ function loudnessGain(buffer: AudioBuffer | undefined): number {
 }
 
 /**
- * Chooses one common tempo and conservative rate/alpha per deck.
- * When the library's tempos are within ~±4%, alpha stays 1 and beatmatching is
- * done purely via a subtle pitch-fader playbackRate — no time-stretch artefacts.
+ * Chooses one common target tempo and a conservative playbackRate per deck.
+ * No time-stretch is ever used; beatmatching is done via subtle pitch-fader
+ * playbackRate corrections only, so audio stays pristine.
  */
 function createPreparedInfos(ready: Track[]): {
   infos: PreparedInfo[];
   targetBpm: number;
-  keyShifts: Record<string, number>;
-  stretchAlphas: Record<string, number>;
 } {
-  // Key transposition is intentionally not applied: WSOLA time-stretch at the
-  // required alpha produced vocoder-like artifacts and badly degraded audio.
   // Tracks play at their original key; ordering uses tempo + energy arc only.
-  const ALPHA_MIN = 0.94;
-  const ALPHA_MAX = 1.06;
-  const shifts = ready.map(() => 0);
-  const baseRate = shifts.map((s) => Math.pow(2, s / 12));
-  const center = median(ready.map((t, i) => t.analysis!.bpm * baseRate[i]));
+  const center = median(ready.map((t) => t.analysis!.bpm));
 
   let targetBpm = center;
   let bestCost = Infinity;
   for (let bpm = 82; bpm <= 160; bpm += 0.5) {
     let cost = Math.abs(bpm - center) * 0.008;
-    let ok = true;
-    for (let i = 0; i < ready.length; i++) {
-      const alpha = bpm / (ready[i].analysis!.bpm * baseRate[i]);
-      if (alpha < ALPHA_MIN || alpha > ALPHA_MAX) { ok = false; break; }
-      // Strongly prefer no time-stretch, then small stretches
-      cost += Math.abs(alpha - 1) * 1.6 + Math.max(0, Math.abs(alpha) - 1.04) * 12;
-    }
-    if (ok && cost < bestCost) { bestCost = cost; targetBpm = bpm; }
+    for (const t of ready) cost += Math.abs(bpm / t.analysis!.bpm - 1) * 0.4;
+    if (cost < bestCost) { bestCost = cost; targetBpm = bpm; }
   }
 
   const P = 60 / targetBpm;
-  const keyShifts: Record<string, number> = {};
-  const stretchAlphas: Record<string, number> = {};
-  const infos = ready.map((t, i) => {
+  const infos = ready.map((t) => {
     const a = t.analysis!;
-    const alpha = clamp(targetBpm / (a.bpm * baseRate[i]), ALPHA_MIN, ALPHA_MAX);
-    // Exact beat lock: playbackRate compensates the residual after WSOLA.
-    const rate = targetBpm / (a.bpm * alpha);
-    const duration = a.duration / alpha;
-    const u0 = a.beatMap.phase / alpha;
+    // Pure pitch-fader tempo sync; no time-stretch (no WSOLA).
+    const rate = clamp(targetBpm / a.bpm, 0.92, 1.08);
+    const duration = a.duration;
+    const u0 = a.beatMap.phase;
     const pu = P * rate;
-    keyShifts[t.id] = shifts[i];
-    stretchAlphas[t.id] = Math.round(alpha * 10000) / 10000;
 
     const sample = (arr: number[], u: number) => {
       const idx = clamp(Math.floor((u / Math.max(0.01, duration)) * arr.length), 0, arr.length - 1);
@@ -330,9 +309,8 @@ function createPreparedInfos(ready: Track[]): {
     };
     return {
       track: t,
-      alpha,
       rate,
-      semitones: shifts[i],
+      semitones: 0,
       duration,
       u0,
       pu,
@@ -343,7 +321,7 @@ function createPreparedInfos(ready: Track[]): {
       ),
     };
   });
-  return { infos, targetBpm, keyShifts, stretchAlphas };
+  return { infos, targetBpm };
 }
 
 function arcTarget(pos: number, style: MixSettings['style']): number {
@@ -436,12 +414,12 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
   if (ready.length < 1) {
     return {
       layers: [], events: [], totalDuration: 0, targetBpm: 120,
-      keyShifts: {}, stretchAlphas: {}, energyCurve: [], maxSimultaneous: 0,
+      energyCurve: [], maxSimultaneous: 0,
       transitionBeats: 0, layerCount: 0,
     };
   }
 
-  const { infos, targetBpm, keyShifts, stretchAlphas } = createPreparedInfos(ready);
+  const { infos, targetBpm } = createPreparedInfos(ready);
   const ordered = orderTracks(infos, settings);
   const n = ordered.length;
   const P = 60 / targetBpm;
@@ -581,7 +559,7 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
   }
 
   return {
-    layers, events, totalDuration, targetBpm, keyShifts, stretchAlphas,
+    layers, events, totalDuration, targetBpm,
     energyCurve, maxSimultaneous: 2, transitionBeats, layerCount: layers.length,
   };
 }
@@ -592,7 +570,7 @@ function crossBeatsFromSec(sec: number, period: number): number {
 
 /**
  * Offline render with professional, transparent processing:
- *  - WSOLA only when strictly needed (alpha within 0.92..1.08)
+ *  - No time-stretch (WSOLA removed; audio must stay pristine)
  *  - Loudness-matched decks, equal-power fades, smooth EQ bass swap
  *  - Gentle sub sonics filter + light glue compression + peak normalisation
  */
@@ -630,8 +608,9 @@ export async function renderLayeredMix(
     if (preparedCache.has(trackId)) return preparedCache.get(trackId)!;
     const t = trackMap.get(trackId);
     if (!t?.buffer) return null;
-    const alpha = plan.stretchAlphas[trackId] ?? 1;
-    const buf = Math.abs(alpha - 1) < 0.002 ? t.buffer : await stretchBuffer(t.buffer, alpha);
+    // No time-stretch: every deck uses its original buffer (WSOLA was removed
+    // because it produced vocoder-like artifacts).
+    const buf = t.buffer;
     preparedCache.set(trackId, buf);
     return buf;
   };

@@ -86,8 +86,6 @@ export type MixPlan = {
   events: MixEvent[];
   totalDuration: number;
   targetBpm: number;
-  keyShifts: Record<string, number>; // semitones applied per track
-  stretchAlphas: Record<string, number>;
   energyCurve: number[];
   maxSimultaneous: number;
   transitionBeats: number;
