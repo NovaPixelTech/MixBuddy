@@ -85,6 +85,7 @@ export type MixPlan = {
   layers: MixLayer[];
   events: MixEvent[];
   totalDuration: number;
+  targetDuration: number;
   targetBpm: number;
   energyCurve: number[];
   maxSimultaneous: number;

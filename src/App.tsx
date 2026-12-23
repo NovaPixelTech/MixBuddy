@@ -31,11 +31,21 @@ const STYLES = [
   { id: 'smooth', name: 'Smooth', desc: 'Gentle extended blends' },
 ] as const;
 
+type MixVersion = {
+  id: string;
+  number: number;
+  plan: MixPlan;
+  url: string;
+  duration: number;
+};
+
+const MAX_SAVED_VERSIONS = 6;
+
 function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [settings, setSettings] = useState<MixSettings>(DEFAULT_SETTINGS);
-  const [plan, setPlan] = useState<MixPlan | null>(null);
-  const [mixUrl, setMixUrl] = useState<string | null>(null);
+  const [versions, setVersions] = useState<MixVersion[]>([]);
+  const [activeVersionId, setActiveVersionId] = useState<string | null>(null);
 
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -47,10 +57,15 @@ function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
-  const mixUrlRef = useRef<string | null>(null);
+  const versionUrlsRef = useRef(new Set<string>());
+  const versionCounterRef = useRef(0);
+  const generationTokenRef = useRef(0);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
   const analyzing = tracks.some((t) => t.status === 'decoding' || t.status === 'analyzing');
+  const activeVersion = versions.find((version) => version.id === activeVersionId) ?? null;
+  const plan = activeVersion?.plan ?? null;
+  const mixUrl = activeVersion?.url ?? null;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -59,10 +74,26 @@ function App() {
 
   // Cleanup object URL
   useEffect(() => {
+    const urls = versionUrlsRef.current;
     return () => {
-      if (mixUrlRef.current) URL.revokeObjectURL(mixUrlRef.current);
+      for (const url of urls) URL.revokeObjectURL(url);
     };
   }, []);
+
+  const clearGeneratedVersions = useCallback(() => {
+    generationTokenRef.current++;
+    versionCounterRef.current = 0;
+    audioRef.current?.pause();
+    for (const version of versions) {
+      URL.revokeObjectURL(version.url);
+      versionUrlsRef.current.delete(version.url);
+    }
+    setVersions([]);
+    setActiveVersionId(null);
+    setIsPlaying(false);
+    setPlayhead(0);
+    setDuration(0);
+  }, [versions]);
 
   const updateTrack = useCallback((id: string, patch: Partial<Track>) => {
     setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
@@ -87,7 +118,7 @@ function App() {
     }));
 
     setTracks((prev) => [...prev, ...newTracks]);
-    setPlan(null);
+    clearGeneratedVersions();
 
     // Analyze sequentially to keep UI responsive
     for (const track of newTracks) {
@@ -104,7 +135,7 @@ function App() {
         updateTrack(track.id, { status: 'error', error: 'Could not decode this file.' });
       }
     }
-  }, [updateTrack]);
+  }, [clearGeneratedVersions, updateTrack]);
 
   const onDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -119,7 +150,7 @@ function App() {
 
   const removeTrack = (id: string) => {
     setTracks((prev) => prev.filter((t) => t.id !== id));
-    setPlan(null);
+    clearGeneratedVersions();
   };
 
   const moveTrack = (id: string, dir: -1 | 1) => {
@@ -133,20 +164,12 @@ function App() {
       copy.splice(next, 0, item);
       return copy;
     });
-    setPlan(null);
+    clearGeneratedVersions();
   };
 
   const clearAll = () => {
     setTracks([]);
-    setPlan(null);
-    if (mixUrlRef.current) {
-      URL.revokeObjectURL(mixUrlRef.current);
-      mixUrlRef.current = null;
-    }
-    setMixUrl(null);
-    setIsPlaying(false);
-    setPlayhead(0);
-    setDuration(0);
+    clearGeneratedVersions();
   };
 
   const handleGenerate = async () => {
@@ -156,24 +179,42 @@ function App() {
     }
     setIsRendering(true);
     setRenderProgress(0);
-    setPlan(null);
     setIsPlaying(false);
+    audioRef.current?.pause();
+    const generationToken = ++generationTokenRef.current;
     try {
       // Use the current tracks list order but only ready ones
       const orderedReady = tracks.filter((t) => t.status === 'ready');
-      const nextPlan = buildLayeredMixPlan(orderedReady, settings);
-      setPlan(nextPlan);
+      const variation = versionCounterRef.current;
+      const nextPlan = buildLayeredMixPlan(orderedReady, settings, variation);
       // small yield so UI updates
       await new Promise((r) => setTimeout(r, 50));
       const buffer = await renderLayeredMix(orderedReady, nextPlan, (p) => setRenderProgress(p * 0.7));
       const mp3 = await audioBufferToMp3(buffer, 256, (p) => setRenderProgress(0.7 + p * 0.3));
-      if (mixUrlRef.current) URL.revokeObjectURL(mixUrlRef.current);
+      if (generationToken !== generationTokenRef.current) return;
       const url = URL.createObjectURL(mp3);
-      mixUrlRef.current = url;
-      setMixUrl(url);
+      const nextNumber = versionCounterRef.current + 1;
+      const version: MixVersion = {
+        id: `mix-version-${nextNumber}`,
+        number: nextNumber,
+        plan: nextPlan,
+        url,
+        duration: buffer.duration,
+      };
+      versionUrlsRef.current.add(url);
+      const nextVersions = [...versions, version];
+      if (nextVersions.length > MAX_SAVED_VERSIONS) {
+        const [oldest] = nextVersions;
+        URL.revokeObjectURL(oldest.url);
+        versionUrlsRef.current.delete(oldest.url);
+        nextVersions.shift();
+      }
+      versionCounterRef.current = nextNumber;
+      setVersions(nextVersions);
+      setActiveVersionId(version.id);
       setDuration(buffer.duration);
       setPlayhead(0);
-      showToast('Your mix is ready. Hit play!');
+      showToast(`Version ${nextNumber} is ready. Generate another to explore a different arrangement.`);
     } catch (err) {
       console.error(err);
       showToast('Something went wrong while rendering the mix.');
@@ -181,6 +222,14 @@ function App() {
       setIsRendering(false);
       setRenderProgress(1);
     }
+  };
+
+  const selectVersion = (version: MixVersion) => {
+    audioRef.current?.pause();
+    setActiveVersionId(version.id);
+    setDuration(version.duration);
+    setPlayhead(0);
+    setIsPlaying(false);
   };
 
   const togglePlay = async () => {
@@ -215,10 +264,10 @@ function App() {
   };
 
   const downloadMix = () => {
-    if (!mixUrl) return;
+    if (!mixUrl || !activeVersion) return;
     const a = document.createElement('a');
     a.href = mixUrl;
-    a.download = `mixbuddy-mix-${new Date().toISOString().slice(0, 10)}.mp3`;
+    a.download = `mixbuddy-mix-v${activeVersion.number}-${new Date().toISOString().slice(0, 10)}.mp3`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -264,7 +313,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy detects every beat, drop and musical key, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phrase-aligned short overlaps, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
+            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phrase-aligned short overlaps, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -454,6 +503,7 @@ function App() {
                   className="range"
                 />
                 <div className="range-scale"><span>3 min</span><span>30 min</span></div>
+                <p className="duration-help">This is a target, not a loop. The mix can be shorter if the tracks don't contain enough usable audio.</p>
               </label>
 
               <div className="field-row-2">
@@ -504,7 +554,7 @@ function App() {
                   ) : (
                     <>
                       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13 3 4 14h7l-1 7 9-11h-7l1-7Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round"/></svg>
-                      Generate DJ Mix
+                      {versions.length ? 'Generate another version' : 'Generate DJ Mix'}
                     </>
                   )}
                 </span>
@@ -512,7 +562,9 @@ function App() {
               <p className="generate-note">
                 {readyTracks.length < 2
                   ? 'Add at least 2 tracks to generate a mix.'
-                  : `Ready to mix ${readyTracks.length} tracks with harmonic phrasing & clean 2-deck transitions.`}
+                  : versions.length
+                    ? `${versions.length} version${versions.length === 1 ? '' : 's'} saved · generate again for a different track order and phrase selection.`
+                    : `Ready to mix ${readyTracks.length} tracks with original-key phrasing & clean 2-deck transitions.`}
               </p>
             </div>
           </section>
@@ -525,7 +577,7 @@ function App() {
               <h2 className="panel-title">The final set</h2>
               <p className="panel-sub">
                 {plan
-                  ? `${plan.layerCount} tracks · ${plan.events.length} mix cues · ${plan.transitionBeats}-beat EQ transitions · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · natural key`
+                  ? `Version ${activeVersion?.number} · ${plan.layerCount} tracks · ${plan.events.length} mix cues · ${plan.transitionBeats}-beat EQ transitions · ${formatTime(plan.totalDuration)} mix (target ${formatTime(plan.targetDuration)}) · ${plan.targetBpm} BPM · original keys`
                   : 'Your generated mix will appear here.'}
               </p>
             </div>
@@ -539,6 +591,27 @@ function App() {
 
           {plan && plan.layers.length > 0 ? (
             <div className="result-body">
+              {versions.length > 0 && (
+                <div className="version-picker" aria-label="Saved mix versions">
+                  <span className="version-picker-label">Versions</span>
+                  {versions.map((version) => (
+                    <button
+                      key={version.id}
+                      type="button"
+                      className={`version-pill ${activeVersionId === version.id ? 'active' : ''}`}
+                      onClick={() => selectVersion(version)}
+                      aria-pressed={activeVersionId === version.id}
+                    >
+                      Version {version.number} <span>{formatTime(version.duration)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {plan.totalDuration < plan.targetDuration - 30 && (
+                <p className="duration-warning" role="status">
+                  Target: {formatTime(plan.targetDuration)}. This version is {formatTime(plan.totalDuration)} because there isn't enough usable source audio to reach the target without looping or stretching tracks. Add more audio for a longer set.
+                </p>
+              )}
               <SetMap plan={plan} playhead={playhead} />
               <div className="timeline">
                 <div className="timeline-caption">
@@ -610,7 +683,7 @@ function App() {
                   </button>
                   <div className="player-body">
                     <div className="player-top">
-                      <span className="player-title">MixBuddy Mix</span>
+                      <span className="player-title">MixBuddy · Version {activeVersion?.number}</span>
                       <span className="player-time">{formatTime(playhead)} <span className="player-time-dim">/ {formatTime(duration || plan.totalDuration)}</span></span>
                     </div>
                     <input
@@ -624,6 +697,7 @@ function App() {
                     />
                   </div>
                   <audio
+                    key={activeVersion?.id}
                     ref={audioRef}
                     src={mixUrl}
                     onTimeUpdate={onTimeUpdate}
@@ -645,7 +719,7 @@ function App() {
                 </div>
               </div>
               <p className="result-empty-title">No mix yet</p>
-              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy will match the musical keys, lock every beat, and layer your tracks like a multi-deck DJ set.</p>
+              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy keeps the original keys, aligns the beats, and layers your tracks with short 2-deck transitions.</p>
             </div>
           )}
         </section>

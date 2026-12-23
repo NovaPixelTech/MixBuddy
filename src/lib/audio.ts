@@ -343,11 +343,20 @@ function arcTarget(pos: number, style: MixSettings['style']): number {
   }
 }
 
-/** Deterministic beam search over track order: harmonic compatibility first,
- *  then tempo continuity and the style's musical energy arc. */
-function orderTracks(infos: PreparedInfo[], settings: MixSettings): PreparedInfo[] {
+/** Deterministic beam search over track order: tempo continuity and the style's
+ *  musical energy arc. A variation index selects another strong arrangement. */
+function stableHash(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  }
+  return hash >>> 0;
+}
+
+function orderTracks(infos: PreparedInfo[], settings: MixSettings, variation: number): PreparedInfo[] {
   const n = infos.length;
-  if (n <= 2) return infos;
+  if (n <= 1) return infos;
+  if (n === 2) return variation % 2 === 0 ? infos : [...infos].reverse();
   const costEdge = (a: PreparedInfo, b: PreparedInfo) => {
     const harm = 0; // no harmonic ordering: audio must stay at original keys
     const tempo = Math.abs(a.track.analysis!.bpm - b.track.analysis!.bpm) / 7;
@@ -378,21 +387,36 @@ function orderTracks(infos: PreparedInfo[], settings: MixSettings): PreparedInfo
     next.sort((a, b) => a.cost - b.cost);
     beam = next.slice(0, WIDTH);
   }
-  return beam[0].seq.map((i) => infos[i]);
+  // Keep the best-ranked arrangements for useful, repeatable alternate versions.
+  const candidateCount = Math.min(16, beam.length);
+  const rank = variation === 0 ? 0 : 1 + ((variation - 1) % Math.max(1, candidateCount - 1));
+  return beam[rank].seq.map((i) => infos[i]);
 }
 
 /** Picks a bar-aligned in-point whose musical bars coincide with the global grid. */
-function pickInPoint(info: PreparedInfo, targetEnergy: number, gridBar: number, preferDrop: boolean): number {
+function pickInPoint(
+  info: PreparedInfo,
+  targetEnergy: number,
+  gridBar: number,
+  preferDrop: boolean,
+  desiredPlaySeconds: number,
+  variation: number,
+  section: number,
+): number {
   const bar = 4 * info.pu;
-  const minPlaySource = Math.min(info.duration * 0.42, 50 * info.rate);
-  const maxIn = Math.max(info.u0, info.duration - minPlaySource);
+  // Don't select an entry point that strands too little source audio to meet
+  // the requested section length. Short tracks still start as early as possible.
+  const sourceToKeep = Math.min(
+    Math.max(0, info.duration - info.u0),
+    Math.max(50 * info.rate, desiredPlaySeconds * info.rate),
+  );
+  const maxIn = Math.max(info.u0, info.duration - sourceToKeep);
   const a = info.track.analysis!;
   const dropU = (a.beatMap.dropAt / a.duration) * info.duration;
   const introU = (a.beatMap.introEnd / a.duration) * info.duration;
   const outroU = (a.beatMap.outroStart / a.duration) * info.duration;
 
-  let bestU = info.u0;
-  let bestScore = -Infinity;
+  const candidates: Array<{ u: number; score: number }> = [];
   const phaseOffset = ((gridBar % 4) + 4) % 4;
   // Walk bar-aligned candidate beats with the same bar phase as the global grid
   for (let k = 0; k <= Math.floor((maxIn - info.u0) / bar) + 1; k++) {
@@ -404,29 +428,40 @@ function pickInPoint(info: PreparedInfo, targetEnergy: number, gridBar: number, 
     if (preferDrop) score += 0.35 * Math.exp(-Math.pow((u - dropU) / (info.duration * 0.16), 2));
     else score += 0.25 * Math.exp(-Math.pow((u - Math.max(introU, info.duration * 0.1)) / (info.duration * 0.2), 2));
     if (u > outroU) score -= 0.5; // avoid starting inside an outro
-    if (score > bestScore) { bestScore = score; bestU = u; }
+    score -= 0.12 * ((u - info.u0) / Math.max(1, maxIn - info.u0));
+    candidates.push({ u, score });
   }
-  return bestU;
+  if (candidates.length === 0) return info.u0;
+  candidates.sort((a, b) => b.score - a.score);
+  const bestScore = candidates[0].score;
+  const nearBest = candidates.filter((candidate) => candidate.score >= bestScore - 0.12);
+  const offset = variation === 0
+    ? 0
+    : (variation + stableHash(info.track.id) + section) % nearBest.length;
+  return nearBest[offset].u;
 }
 
-export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): MixPlan {
+export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings, variation = 0): MixPlan {
   const ready = tracks.filter((t) => t.analysis && t.buffer);
   if (ready.length < 1) {
     return {
-      layers: [], events: [], totalDuration: 0, targetBpm: 120,
+      layers: [], events: [], totalDuration: 0, targetDuration: settings.targetMinutes * 60, targetBpm: 120,
       energyCurve: [], maxSimultaneous: 0,
       transitionBeats: 0, layerCount: 0,
     };
   }
 
   const { infos, targetBpm } = createPreparedInfos(ready);
-  const ordered = orderTracks(infos, settings);
+  const normalizedVariation = Math.max(0, Math.floor(variation));
+  const ordered = orderTracks(infos, settings, normalizedVariation);
   const n = ordered.length;
   const P = 60 / targetBpm;
   const transitionBeats = settings.transition === 'short' ? 4 : settings.transition === 'classic' ? 8 : 16;
-  const crossDur = clamp(transitionBeats * P, 2.2, 12);
+  const crossDur = n > 1 ? clamp(transitionBeats * P, 2.2, 12) : 0;
   const targetSec = settings.targetMinutes * 60;
-  const idealPlay = (targetSec + Math.max(0, n - 1) * crossDur) / n;
+  // Account for overlaps and the final outro so the planned timeline lands on
+  // the requested total rather than adding transition/outro time on top.
+  const idealPlay = Math.max(0, (targetSec + Math.max(0, n - 2) * crossDur - settings.outroSeconds) / n);
   const bar = 4 * P;
 
   const runs: DeckRun[] = [];
@@ -435,7 +470,7 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
 
   // First deck: begin on the first track's intro, aligned to global bar 0
   const first = ordered[0];
-  const firstIn = pickInPoint(first, arcTarget(0, settings.style), 0, false);
+  const firstIn = pickInPoint(first, arcTarget(0, settings.style), 0, false, idealPlay, normalizedVariation, 0);
   const firstFadeIn = Math.min(settings.introSeconds, (first.duration - firstIn) / first.rate * 0.35);
   runs.push({
     info: first, startAt: 0, endAt: 0, inAt: firstIn,
@@ -462,7 +497,16 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
     const cross = Math.min(crossDur, Math.max(1.5, prevNaturalEnd - crossStart));
     const crossEnd = crossStart + cross;
     const gridBar = Math.round(crossStart / P);
-    const inAt = pickInPoint(cur, arcTarget(i / (n - 1), settings.style), gridBar, settings.style === 'peak' || settings.style === 'club');
+    const desiredPlay = idealPlay + (i === n - 1 ? crossDur + settings.outroSeconds : 0);
+    const inAt = pickInPoint(
+      cur,
+      arcTarget(i / (n - 1), settings.style),
+      gridBar,
+      settings.style === 'peak' || settings.style === 'club',
+      desiredPlay,
+      normalizedVariation,
+      i,
+    );
     const swapOffset = Math.round((cross * 0.62) / P) * P;
     const bassSwapAt = crossStart + clamp(swapOffset, cross * 0.3, cross * 0.8);
 
@@ -559,7 +603,7 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings): Mix
   }
 
   return {
-    layers, events, totalDuration, targetBpm,
+    layers, events, totalDuration, targetDuration: targetSec, targetBpm,
     energyCurve, maxSimultaneous: 2, transitionBeats, layerCount: layers.length,
   };
 }
@@ -580,7 +624,7 @@ export async function renderLayeredMix(
   onProgress?: (p: number) => void,
 ): Promise<AudioBuffer> {
   const sampleRate = 44100;
-  const length = Math.ceil((plan.totalDuration + 2) * sampleRate);
+  const length = Math.max(1, Math.ceil(plan.totalDuration * sampleRate));
   const offline = new OfflineAudioContext(2, length, sampleRate);
 
   const subFilter = offline.createBiquadFilter();

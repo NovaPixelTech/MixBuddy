@@ -1,6 +1,6 @@
 # MixBuddy — Your AI DJ
 
-MixBuddy is a modern, browser-based **AI DJ mix creator**. Import your local audio library and it automatically builds a beat-matched, harmonically-matched set with professional DJ phrasing — not just a concatenated playlist.
+MixBuddy is a modern, browser-based **AI DJ mix creator**. Import your local audio library and it automatically builds a beat-matched set with professional DJ phrasing — not just a concatenated playlist.
 
 Everything runs **locally in your browser**: no uploads, no servers, no accounts.
 
@@ -12,6 +12,8 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 - **One shared beat grid** — a common target BPM is chosen; entry points snap to bar-aligned beats so every transition lines up on the grid.
 - **2-deck phrasing, never stacked decks** — each transition is a short, phrase-aligned overlap (4 / 8 / 16 beats selectable) with equal-power crossfades and a smooth EQ bass swap. At most 2 decks are ever audible at once, and only for seconds, so no track is randomly stacked across the whole mix.
 - **4 deterministic styles** — `Club` (energy arc + bass swaps), `Progressive` (slow build & breakdown), `Peak Time` (high drive, fast blends) and `Smooth` (gentle extended blends).
+- **Alternate versions** — generate multiple arrangements with the same settings, switch between saved versions, and download the selected version. Versions vary track order and phrase-aligned entry points.
+- **Honest duration targets** — the target length guides the arrangement, but MixBuddy does not loop or stretch tracks. A mix may be shorter when there is not enough usable source audio; the app shows the target and actual duration.
 - **Real DJ techniques** — equal-power crossfades, smooth EQ bass swap (low-end handover on the beat grid), filter opening on intros, filter close on outros, all scheduled on an `OfflineAudioContext`.
 - **Clean mastering** — loudness-matched decks, a gentle sub-sonic high-pass, smooth low-pass ramps, glue compression and final peak normalisation to -1 dBFS.
 - **Visual set map & lane timeline** — energy curve with mix-event markers, deck count badges, and a per-track lane view.
