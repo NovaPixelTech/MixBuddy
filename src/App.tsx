@@ -5,12 +5,12 @@ import type { MixPlan, MixSettings, Track } from './types';
 import {
   analyzeBuffer,
   audioBufferToMp3,
-  buildMixPlan,
+  buildLayeredMixPlan,
   decodeFile,
   fileDisplayName,
   formatTime,
   makeIdColor,
-  renderMix,
+  renderLayeredMix,
   uid,
 } from './lib/audio';
 
@@ -18,10 +18,20 @@ const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
 const DEFAULT_SETTINGS: MixSettings = {
   style: 'club',
+  keyMode: 'auto',
+  density: 'full',
   targetMinutes: 8,
   introSeconds: 8,
   outroSeconds: 12,
 };
+
+const STYLES = [
+  { id: 'club', name: 'Club', desc: 'Energy arc + bass swaps' },
+  { id: 'progressive', name: 'Progressive', desc: 'Slow build & breakdown' },
+  { id: 'harmonic', name: 'Harmonic', desc: 'Scale-locked flow' },
+  { id: 'peak', name: 'Peak Time', desc: '3–4 decks, high drive' },
+  { id: 'smooth', name: 'Smooth', desc: 'Gentle layered blend' },
+] as const;
 
 function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -153,11 +163,11 @@ function App() {
     try {
       // Use the current tracks list order but only ready ones
       const orderedReady = tracks.filter((t) => t.status === 'ready');
-      const nextPlan = buildMixPlan(orderedReady, settings);
+      const nextPlan = buildLayeredMixPlan(orderedReady, settings);
       setPlan(nextPlan);
       // small yield so UI updates
       await new Promise((r) => setTimeout(r, 50));
-      const buffer = await renderMix(orderedReady, nextPlan, (p) => setRenderProgress(p * 0.7));
+      const buffer = await renderLayeredMix(orderedReady, nextPlan, (p) => setRenderProgress(p * 0.7));
       const mp3 = await audioBufferToMp3(buffer, 192, (p) => setRenderProgress(0.7 + p * 0.3));
       if (mixUrlRef.current) URL.revokeObjectURL(mixUrlRef.current);
       const url = URL.createObjectURL(mp3);
@@ -256,7 +266,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy maps every beat, drop and mood shift, then beatmatches your tracks with tempo sync, EQ sweeps, and seamless crossfades &mdash; like a real DJ, automatically.
+            MixBuddy detects every beat, drop and musical key, transposes your tracks into one common scale, then layers 2&ndash;4 decks simultaneously on a locked beat grid with EQ separation, bass swaps and filter sweeps &mdash; a real DJ mix, automatically.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -336,6 +346,9 @@ function App() {
                         {track.status === 'ready' && track.analysis ? (
                           <>
                             <span className="meta-pill">{Math.round(track.analysis.bpm)} BPM</span>
+                            <span className="meta-pill meta-key" title={`Detected key · Camelot ${track.analysis.key.camelot}`}>
+                              {track.analysis.key.name} · {track.analysis.key.camelot}
+                            </span>
                             <span className="meta-pill">{formatTime(track.analysis.duration)}</span>
                             <span className="meta-pill meta-mood">{track.analysis.mood}</span>
                             <span className="meta-pill">Drop {formatTime(track.analysis.beatMap.dropAt)}</span>
@@ -393,21 +406,60 @@ function App() {
               <label className="field">
                 <span className="field-label">Mix style</span>
                 <div className="style-pills">
-                  {(['club', 'smooth', 'energetic'] as const).map((s) => (
+                  {STYLES.map((s) => (
                     <button
-                      key={s}
+                      key={s.id}
                       type="button"
-                      className={`style-pill ${settings.style === s ? 'active' : ''}`}
-                      onClick={() => setSettings((p) => ({ ...p, style: s }))}
+                      className={`style-pill ${settings.style === s.id ? 'active' : ''}`}
+                      onClick={() => setSettings((p) => ({ ...p, style: s.id }))}
                     >
-                      <span className="style-pill-name">{s === 'club' ? 'Club' : s === 'smooth' ? 'Smooth' : 'Energetic'}</span>
-                      <span className="style-pill-desc">
-                        {s === 'club' ? 'Build & peak' : s === 'smooth' ? 'Gentle flow' : 'High energy'}
-                      </span>
+                      <span className="style-pill-name">{s.name}</span>
+                      <span className="style-pill-desc">{s.desc}</span>
                     </button>
                   ))}
                 </div>
               </label>
+
+              <div className="field-row-2">
+                <label className="field">
+                  <span className="field-label">Harmonic key lock</span>
+                  <div className="mini-pills">
+                    {([
+                      ['auto', 'Auto key'],
+                      ['first', 'First track'],
+                      ['off', 'Off'],
+                    ] as const).map(([id, name]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`mini-pill ${settings.keyMode === id ? 'active' : ''}`}
+                        onClick={() => setSettings((p) => ({ ...p, keyMode: id }))}
+                      >
+                        {name}
+                      </button>
+                    ))}
+                  </div>
+                </label>
+                <label className="field">
+                  <span className="field-label">Simultaneous decks</span>
+                  <div className="mini-pills">
+                    {([
+                      ['light', '2 decks'],
+                      ['balanced', '3 decks'],
+                      ['full', 'Up to 4'],
+                    ] as const).map(([id, name]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`mini-pill ${settings.density === id ? 'active' : ''}`}
+                        onClick={() => setSettings((p) => ({ ...p, density: id }))}
+                      >
+                        {name}
+                      </button>
+                    ))}
+                  </div>
+                </label>
+              </div>
 
               <label className="field">
                 <div className="field-row">
@@ -481,7 +533,7 @@ function App() {
               <p className="generate-note">
                 {readyTracks.length < 2
                   ? 'Add at least 2 tracks to generate a mix.'
-                  : `Ready to mix ${readyTracks.length} tracks into a ${settings.style} set.`}
+                  : `Ready to lock ${readyTracks.length} tracks to one key & beat grid in a ${settings.style} set.`}
               </p>
             </div>
           </section>
@@ -493,7 +545,9 @@ function App() {
               <p className="panel-step">03 / Your mix</p>
               <h2 className="panel-title">The final set</h2>
               <p className="panel-sub">
-                {plan ? `${plan.items.length} tracks · ${plan.parts.length} mix sections · ${formatTime(plan.totalDuration)} · ~${plan.avgBpm} BPM` : 'Your generated mix will appear here.'}
+                {plan
+                  ? `${plan.layerCount} tracks · ${plan.events.length} mix events · up to ${plan.maxSimultaneous} decks at once · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · ${plan.targetKey ? `${plan.targetKey.name} / ${plan.targetKey.camelot}` : 'natural key'}`
+                  : 'Your generated mix will appear here.'}
               </p>
             </div>
             {mixUrl && (
@@ -504,35 +558,47 @@ function App() {
             )}
           </div>
 
-          {plan && plan.items.length > 0 ? (
+          {plan && plan.layers.length > 0 ? (
             <div className="result-body">
-              <SetMap plan={plan} tracks={tracks} playhead={playhead} />
+              <SetMap plan={plan} playhead={playhead} />
               <div className="timeline">
-                <div className="timeline-bar">
-                  {plan.items.map((item, i) => {
-                    const t = tracks.find((x) => x.id === item.trackId);
-                    const left = (item.startAt / plan.totalDuration) * 100;
-                    const width = ((item.outAt - item.inAt) / plan.totalDuration) * 100;
-                    return (
-                      <div
-                        key={`${item.trackId}-${i}`}
-                        className="timeline-seg"
-                        style={{
-                          left: `${left}%`,
-                          width: `${width}%`,
-                          background: `linear-gradient(135deg, ${makeIdColor(item.trackId)}, ${makeIdColor(item.trackId)}88)`,
-                        }}
-                        title={t?.name || 'Track'}
-                      >
-                        <span className="timeline-seg-label">{t?.name || `Track ${i + 1}`}</span>
+                <div className="timeline-caption">
+                  <span>Multi-deck lanes · overlapping bars play simultaneously</span>
+                  <span className="timeline-eq-key">EQ: <b>bass</b> · <b>mid</b> · <b>high</b> · <b>full</b></span>
+                </div>
+                <div className="timeline-lanes-wrap">
+                  {tracks.filter((t) => plan.layers.some((l) => l.trackId === t.id)).map((t) => (
+                    <div className="timeline-lane" key={t.id}>
+                      <div className="lane-label" title={t.name}>
+                        <span className="legend-dot" style={{ background: makeIdColor(t.id) }} />
+                        <span className="lane-name">{t.name}</span>
                       </div>
-                    );
-                  })}
-                  {duration > 0 && (
-                    <div className="timeline-playhead" style={{ left: `${(playhead / duration) * 100}%` }} />
+                      <div className="lane-track">
+                        {plan.layers.filter((l) => l.trackId === t.id).map((l) => {
+                          const width = ((l.endAt - l.startAt) / plan.totalDuration) * 100;
+                          return (
+                            <div
+                              key={l.id}
+                              className={`lane-seg lane-${l.band}`}
+                              style={{
+                                left: `${(l.startAt / plan.totalDuration) * 100}%`,
+                                width: `${Math.max(0.35, width)}%`,
+                                background: `linear-gradient(135deg, ${makeIdColor(t.id)}, ${makeIdColor(t.id)}99)`,
+                              }}
+                              title={`${t.name} · ${l.band} EQ · ${formatTime(l.startAt)}–${formatTime(l.endAt)}`}
+                            >
+                              {width > 6 && <span className="lane-band">{l.band}</span>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                  {plan.totalDuration > 0 && (
+                    <div className="timeline-playhead timeline-playhead-full" style={{ left: `calc(160px + (100% - 160px) * ${Math.min(1, playhead / plan.totalDuration)})` }} />
                   )}
                 </div>
-                <div className="timeline-scale">
+                <div className="timeline-scale timeline-scale-indented">
                   <span>0:00</span>
                   <span>{formatTime(plan.totalDuration / 2)}</span>
                   <span>{formatTime(plan.totalDuration)}</span>
@@ -540,13 +606,17 @@ function App() {
               </div>
 
               <div className="mix-legend">
-                {plan.items.map((item, i) => {
-                  const t = tracks.find((x) => x.id === item.trackId);
+                {tracks.filter((t) => plan.layers.some((l) => l.trackId === t.id)).map((t) => {
+                  const shift = plan.keyShifts[t.id] ?? 0;
+                  const plays = plan.layers.filter((l) => l.trackId === t.id).length;
                   return (
-                    <div className="legend-item" key={`${item.trackId}-l-${i}`}>
-                      <span className="legend-dot" style={{ background: makeIdColor(item.trackId) }} />
-                      <span className="legend-name">{t?.name || 'Track'}</span>
-                      <span className="legend-time">{formatTime(item.startAt)}</span>
+                    <div className="legend-item" key={`${t.id}-l`}>
+                      <span className="legend-dot" style={{ background: makeIdColor(t.id) }} />
+                      <span className="legend-name">{t.name}</span>
+                      <span className="legend-time">
+                        {plan.targetKey && shift !== 0 ? `${shift > 0 ? '+' : ''}${shift} st` : 'orig key'}
+                        {' · '}{plays} run{plays > 1 ? 's' : ''}
+                      </span>
                     </div>
                   );
                 })}
@@ -598,7 +668,7 @@ function App() {
                 </div>
               </div>
               <p className="result-empty-title">No mix yet</p>
-              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy will handle the beatmatching and transitions.</p>
+              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy will match the musical keys, lock every beat, and layer your tracks like a multi-deck DJ set.</p>
             </div>
           )}
         </section>

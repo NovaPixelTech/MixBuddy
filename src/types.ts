@@ -1,19 +1,25 @@
+import type { MusicalKey } from './lib/key';
+
 export type BeatMap = {
   bpm: number;
   phase: number; // seconds of the first beat from track start
-  beatTimes: number[]; // seconds of every detected beat
-  energyCurve: number[]; // ~64 normalized energy buckets (0..1)
-  dropAt: number; // seconds of the strongest energy rise
-  introEnd: number; // seconds where the track reaches full energy
-  outroStart: number; // seconds where energy starts to fall
+  beatTimes: number[];
+  energyCurve: number[]; // 64 normalized energy buckets
+  lowCurve: number[];
+  highCurve: number[];
+  dropAt: number;
+  introEnd: number;
+  outroStart: number;
 };
 
 export type TrackAnalysis = {
   bpm: number;
-  energy: number; // 0-1
-  brightness: number; // 0-1
+  energy: number;
+  brightness: number;
   duration: number;
   mood: string;
+  key: MusicalKey;
+  bands: { low: number; mid: number; high: number };
   beatMap: BeatMap;
 };
 
@@ -29,40 +35,60 @@ export type Track = {
   artHue: number;
 };
 
-export type TransitionPart = {
-  kind: 'intro' | 'crossfade' | 'outro';
-  fromTrackId?: string;
-  toTrackId?: string;
-  startAt: number;
-  duration: number;
-  beats: number;
-};
-
-export type MixPlanItem = {
-  trackId: string;
-  role: 'intro' | 'main' | 'outro';
-  startAt: number; // seconds in mix
-  inAt: number; // seconds into source track
-  outAt: number; // seconds into source track
-  playbackRate: number; // tempo match (beatmatching)
-  effectiveBpm: number;
-  fadeIn: number; // mix seconds
-  fadeOut: number; // mix seconds
-  filterIn: boolean; // low-pass opening / high-pass cut
-  filterOut: boolean;
-};
-
-export type MixPlan = {
-  items: MixPlanItem[];
-  parts: TransitionPart[];
-  totalDuration: number;
-  avgBpm: number;
-  energyCurve: number[];
-};
+export type MixStyle = 'club' | 'progressive' | 'harmonic' | 'peak' | 'smooth';
+export type KeyMode = 'auto' | 'first' | 'off';
+export type LayerDensity = 'light' | 'balanced' | 'full';
 
 export type MixSettings = {
-  style: 'club' | 'smooth' | 'energetic';
+  style: MixStyle;
+  keyMode: KeyMode;
+  density: LayerDensity;
   targetMinutes: number;
   introSeconds: number;
   outroSeconds: number;
+};
+
+export type EqBand = 'full' | 'bass' | 'mid' | 'high';
+
+export type MixLayer = {
+  id: string;
+  trackId: string;
+  startAt: number; // mix seconds
+  endAt: number; // mix seconds
+  inAt: number; // seconds into the prepared (stretched) track
+  rate: number; // playbackRate = pitch transposition factor
+  band: EqBand;
+  gain: number;
+  fadeIn: number;
+  fadeOut: number;
+  introSweep: boolean;
+  outroSweep: boolean;
+  bassSwapIn: boolean;
+  bassSwapOut: boolean;
+};
+
+export type MixEventKind = 'intro' | 'layer-in' | 'layer-out' | 'bass-swap' | 'peak' | 'breakdown' | 'outro';
+
+export type MixEvent = {
+  kind: MixEventKind;
+  at: number;
+  label: string;
+  detail: string;
+  trackIds: string[];
+  activeCount: number;
+  section: number;
+};
+
+export type MixPlan = {
+  layers: MixLayer[];
+  events: MixEvent[];
+  totalDuration: number;
+  targetBpm: number;
+  targetKey: MusicalKey | null;
+  keyShifts: Record<string, number>; // semitones applied per track
+  stretchAlphas: Record<string, number>;
+  energyCurve: number[];
+  maxSimultaneous: number;
+  transitionBeats: number;
+  layerCount: number;
 };
