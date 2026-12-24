@@ -456,6 +456,37 @@
   background: rgba(255, 91, 110, 0.1);
   border-color: rgba(255, 91, 110, 0.2);
 }
+.key-recommendation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid rgba(124,255,196,0.18);
+  border-radius: 13px;
+  background: rgba(124,255,196,0.045);
+}
+.key-recommendation-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.key-recommendation-copy strong { color: #7cffc4; font-size: 0.78rem; }
+.key-recommendation-copy span { color: var(--text); font-size: 0.76rem; }
+.key-recommendation-copy small { color: var(--text-dim); font-size: 0.68rem; line-height: 1.4; }
+.key-recommendation-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+.key-recommendation-toggle input { accent-color: var(--accent); }
+.key-recommendation-toggle:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
 
 /* Empty hint */
 .empty-hint {
@@ -723,16 +754,27 @@
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
-.duration-warning {
+.loop-note {
   margin: 0;
   padding: 12px 14px;
-  border: 1px solid rgba(255,184,77,0.24);
+  border: 1px solid rgba(124,156,255,0.24);
   border-radius: 12px;
-  background: rgba(255,184,77,0.06);
+  background: rgba(124,156,255,0.06);
+  color: #b7c7ff;
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+.sync-note {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid rgba(255,184,77,0.2);
+  border-radius: 12px;
+  background: rgba(255,184,77,0.045);
   color: #e6c898;
   font-size: 0.78rem;
   line-height: 1.5;
 }
+.sync-note-warning { border-color: rgba(255,138,154,0.22); background: rgba(255,138,154,0.05); color: #f0b2bd; }
 
 .spinner {
   width: 18px;
@@ -1214,6 +1256,7 @@
   .dropzone-badge { margin-left: 0; }
   .track-row { flex-wrap: wrap; }
   .track-actions { width: 100%; justify-content: flex-end; margin-left: 0; padding-top: 4px; }
+  .key-recommendation { align-items: flex-start; flex-direction: column; }
   .player { flex-wrap: wrap; }
   .player-body { width: 100%; order: 3; flex-basis: 100%; }
 }

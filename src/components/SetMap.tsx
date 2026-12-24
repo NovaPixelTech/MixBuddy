@@ -12,6 +12,7 @@ const EVENT_COLORS: Record<MixEventKind, string> = {
   'layer-in': '#a3ff12',
   'layer-out': '#ff8a9a',
   'bass-swap': '#ffb84d',
+  loop: '#7c9cff',
   peak: '#ff4fd8',
   breakdown: '#7c9cff',
   outro: '#ff4fd8',
@@ -22,6 +23,7 @@ const EVENT_ICONS: Record<MixEventKind, string> = {
   'layer-in': '＋',
   'layer-out': '－',
   'bass-swap': '⇄',
+  loop: '↻',
   peak: '✦',
   breakdown: '◐',
   outro: '↘',
@@ -44,7 +46,7 @@ export function SetMap({ plan, playhead }: Props) {
     <div className="setmap">
       <div className="setmap-head">
         <div>
-          <p className="setmap-eyebrow">Beatmap · 2-deck phrasing</p>
+          <p className="setmap-eyebrow">Beatmap · phase-locked 2-deck phrasing</p>
           <h3 className="setmap-title">Your set, mapped out</h3>
         </div>
         <div className="setmap-legend">
@@ -103,7 +105,7 @@ export function SetMap({ plan, playhead }: Props) {
         })}
       </div>
       <p className="setmap-footnote">
-        {namesCount(plan)} · max {plan.maxSimultaneous} decks overlapping at once, during short transitions only
+        {namesCount(plan)} · max {plan.maxSimultaneous} decks overlapping during selected beat-locked transitions
       </p>
     </div>
   );

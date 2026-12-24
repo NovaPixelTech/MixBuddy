@@ -3,6 +3,7 @@ import type { MusicalKey } from './lib/key';
 export type BeatMap = {
   bpm: number;
   phase: number; // seconds of the first beat from track start
+  confidence: number; // estimated beat-grid confidence, 0..1
   beatTimes: number[];
   energyCurve: number[]; // 64 normalized energy buckets
   lowCurve: number[];
@@ -36,7 +37,7 @@ export type Track = {
 };
 
 export type MixStyle = 'club' | 'progressive' | 'peak' | 'smooth';
-export type TransitionLength = 'short' | 'classic' | 'extended';
+export type TransitionLength = 4 | 8 | 16 | 32 | 64 | 128;
 
 export type MixSettings = {
   style: MixStyle;
@@ -55,8 +56,10 @@ export type MixLayer = {
   trackId: string;
   startAt: number;
   endAt: number;
-  inAt: number; // seconds into the prepared (stretched) buffer
+  inAt: number; // seconds into the original source buffer
   rate: number; // playbackRate (tempo/pitch lock)
+  looped: boolean;
+  loopEnd?: number; // source-buffer time; loop start is inAt
   band: EqBand;
   gain: number; // loudness-normalised deck gain
   fadeIn: number;
@@ -69,7 +72,7 @@ export type MixLayer = {
   bassSwapAt?: number;
 };
 
-export type MixEventKind = 'intro' | 'layer-in' | 'layer-out' | 'bass-swap' | 'peak' | 'breakdown' | 'outro';
+export type MixEventKind = 'intro' | 'layer-in' | 'layer-out' | 'bass-swap' | 'loop' | 'peak' | 'breakdown' | 'outro';
 
 export type MixEvent = {
   kind: MixEventKind;
@@ -87,6 +90,9 @@ export type MixPlan = {
   totalDuration: number;
   targetDuration: number;
   targetBpm: number;
+  beatLockErrorPercent: number;
+  excludedTrackIds: string[];
+  transitionExcludedTrackIds: string[];
   energyCurve: number[];
   maxSimultaneous: number;
   transitionBeats: number;

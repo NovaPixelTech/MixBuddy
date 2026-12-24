@@ -7,13 +7,14 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 ## What it does
 
 - **Import anything** — drag & drop MP3, WAV, M4A, AAC, FLAC, OGG, AIFF, WMA (any format your browser can decode), from multiple files at once.
-- **Beatmap & music analysis** — for every track it extracts BPM, precise beat grid & phase, energy / low / high envelopes, intro / drop / outro points, brightness and a mood label.
-- **Pro DJ sequencing** — tracks are ordered by tempo continuity and the style's energy arc. Tracks play at their original key; key/harmonic transposition is intentionally not used (WSOLA time-stretch artefacts badly degrade audio quality).
+- **Beatmap & music analysis** — for every track it extracts BPM and beat timestamps, refines beat phase against spectral-flux onsets, and estimates beat-grid confidence plus energy / low / high envelopes, intro / drop / outro points, brightness and mood.
+- **Pro DJ sequencing** — tracks are ordered by tempo continuity and the style's energy arc. Tracks play at their original key; key compatibility is used for suggestions, never transposition.
 - **One shared beat grid** — a common target BPM is chosen; entry points snap to bar-aligned beats so every transition lines up on the grid.
-- **2-deck phrasing, never stacked decks** — each transition is a short, phrase-aligned overlap (4 / 8 / 16 beats selectable) with equal-power crossfades and a smooth EQ bass swap. At most 2 decks are ever audible at once, and only for seconds, so no track is randomly stacked across the whole mix.
+- **2-deck phrasing, never stacked decks** — phrase-aligned equal-power crossfades and smooth EQ bass swaps, selectable at 4 / 8 / 16 / 32 / 64 / 128 beats. At most two decks are audible at once; very long transition choices may reduce the number of unique tracks to preserve clean handovers.
 - **4 deterministic styles** — `Club` (energy arc + bass swaps), `Progressive` (slow build & breakdown), `Peak Time` (high drive, fast blends) and `Smooth` (gentle extended blends).
 - **Alternate versions** — generate multiple arrangements with the same settings, switch between saved versions, and download the selected version. Versions vary track order and phrase-aligned entry points.
-- **Honest duration targets** — the target length guides the arrangement, but MixBuddy does not loop or stretch tracks. A mix may be shorter when there is not enough usable source audio; the app shows the target and actual duration.
+- **Beat-locked phrase looping** — if the requested duration exceeds the available source material, MixBuddy reuses aligned musical phrases with AudioBufferSource loop points to meet the target without time-stretching.
+- **Harmonic suggestions** — recommends the largest compatible key group using same-key, relative major/minor, and adjacent Camelot relationships; optionally mix only that group.
 - **Real DJ techniques** — equal-power crossfades, smooth EQ bass swap (low-end handover on the beat grid), filter opening on intros, filter close on outros, all scheduled on an `OfflineAudioContext`.
 - **Clean mastering** — loudness-matched decks, a gentle sub-sonic high-pass, smooth low-pass ramps, glue compression and final peak normalisation to -1 dBFS.
 - **Visual set map & lane timeline** — energy curve with mix-event markers, deck count badges, and a per-track lane view.
@@ -21,7 +22,7 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 
 ## Tech stack
 
-React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`), `music-tempo` for tempo induction, and `@breezystack/lamejs` for MP3 mastering. No time-stretch (WSOLA) is used, so audio stays pristine; tempo matching uses subtle pitch-fader playbackRate corrections only.
+React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`), `music-tempo` for tempo and beat tracking, and `@breezystack/lamejs` for MP3 mastering. No time-stretch (WSOLA) is used; beat matching uses phase-refined grids and subtle playbackRate corrections.
 
 ## Run locally
 

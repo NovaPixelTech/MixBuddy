@@ -13,12 +13,13 @@ import {
   renderLayeredMix,
   uid,
 } from './lib/audio';
+import { areKeysCompatible } from './lib/key';
 
 const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
 const DEFAULT_SETTINGS: MixSettings = {
   style: 'club',
-  transition: 'classic',
+  transition: 8,
   targetMinutes: 8,
   introSeconds: 8,
   outroSeconds: 12,
@@ -41,9 +42,41 @@ type MixVersion = {
 
 const MAX_SAVED_VERSIONS = 6;
 
+function findSuggestedTrackIds(tracks: Track[]): Set<string> {
+  const keyedTracks = tracks.filter((track) => track.analysis?.key && track.analysis.key.confidence >= 0.15);
+  const uniqueKeys = [...new Map(keyedTracks.map((track) => {
+    const key = track.analysis!.key;
+    return [`${key.root}-${key.mode}`, key] as const;
+  })).values()];
+  if (!uniqueKeys.length) return new Set();
+
+  let bestIds = new Set<string>();
+  let bestConfidence = -1;
+  for (let i = 0; i < uniqueKeys.length; i++) {
+    for (let j = i; j < uniqueKeys.length; j++) {
+      if (!areKeysCompatible(uniqueKeys[i], uniqueKeys[j])) continue;
+      const selectedKeys = new Set([
+        `${uniqueKeys[i].root}-${uniqueKeys[i].mode}`,
+        `${uniqueKeys[j].root}-${uniqueKeys[j].mode}`,
+      ]);
+      const selected = keyedTracks.filter((track) => {
+        const key = track.analysis!.key;
+        return selectedKeys.has(`${key.root}-${key.mode}`);
+      });
+      const confidence = selected.reduce((sum, track) => sum + track.analysis!.key.confidence, 0) / selected.length;
+      if (selected.length > bestIds.size || (selected.length === bestIds.size && confidence > bestConfidence)) {
+        bestIds = new Set(selected.map((track) => track.id));
+        bestConfidence = confidence;
+      }
+    }
+  }
+  return bestIds;
+}
+
 function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [settings, setSettings] = useState<MixSettings>(DEFAULT_SETTINGS);
+  const [compatibleOnly, setCompatibleOnly] = useState(false);
   const [versions, setVersions] = useState<MixVersion[]>([]);
   const [activeVersionId, setActiveVersionId] = useState<string | null>(null);
 
@@ -62,6 +95,15 @@ function App() {
   const generationTokenRef = useRef(0);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
+  const suggestedTrackIds = useMemo(() => findSuggestedTrackIds(readyTracks), [readyTracks]);
+  const suggestedTracks = useMemo(
+    () => readyTracks.filter((track) => suggestedTrackIds.has(track.id)),
+    [readyTracks, suggestedTrackIds],
+  );
+  const suggestedKeyConfidence = suggestedTracks.length
+    ? Math.round(suggestedTracks.reduce((sum, track) => sum + (track.analysis?.key.confidence ?? 0), 0) / suggestedTracks.length * 100)
+    : 0;
+  const mixTracks = compatibleOnly ? suggestedTracks : readyTracks;
   const analyzing = tracks.some((t) => t.status === 'decoding' || t.status === 'analyzing');
   const activeVersion = versions.find((version) => version.id === activeVersionId) ?? null;
   const plan = activeVersion?.plan ?? null;
@@ -173,8 +215,10 @@ function App() {
   };
 
   const handleGenerate = async () => {
-    if (readyTracks.length < 2) {
-      showToast('Add at least 2 analyzed tracks to build a mix.');
+    if (mixTracks.length < 2) {
+      showToast(compatibleOnly
+        ? 'The suggested key-compatible set needs at least 2 tracks. Add a compatible track or turn off the key filter.'
+        : 'Add at least 2 analyzed tracks to build a mix.');
       return;
     }
     setIsRendering(true);
@@ -184,7 +228,8 @@ function App() {
     const generationToken = ++generationTokenRef.current;
     try {
       // Use the current tracks list order but only ready ones
-      const orderedReady = tracks.filter((t) => t.status === 'ready');
+      const orderedReady = tracks.filter((t) => t.status === 'ready'
+        && (!compatibleOnly || suggestedTrackIds.has(t.id)));
       const variation = versionCounterRef.current;
       const nextPlan = buildLayeredMixPlan(orderedReady, settings, variation);
       // small yield so UI updates
@@ -313,7 +358,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phrase-aligned short overlaps, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
+            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phase-locked phrase transitions, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -393,7 +438,10 @@ function App() {
                         {track.status === 'ready' && track.analysis ? (
                           <>
                             <span className="meta-pill">{Math.round(track.analysis.bpm)} BPM</span>
-                            <span className="meta-pill meta-key" title={`Detected key · Camelot ${track.analysis.key.camelot}`}>
+                            <span className="meta-pill" title="Beat-grid analysis confidence">
+                              Grid {Math.round(track.analysis.beatMap.confidence * 100)}%
+                            </span>
+                            <span className="meta-pill meta-key" title={`Detected key confidence ${Math.round(track.analysis.key.confidence * 100)}% · Camelot ${track.analysis.key.camelot}`}>
                               {track.analysis.key.name} · {track.analysis.key.camelot}
                             </span>
                             <span className="meta-pill">{formatTime(track.analysis.duration)}</span>
@@ -428,6 +476,38 @@ function App() {
                   </li>
                 ))}
               </ul>
+            )}
+
+            {readyTracks.length >= 2 && (
+              <div className="key-recommendation">
+                <div className="key-recommendation-copy">
+                  <strong>Harmonic compatibility suggestion</strong>
+                  <span>
+                    Best group: {suggestedTracks.length}/{readyTracks.length} tracks ·{' '}
+                    {[...new Map(suggestedTracks.map((track) => {
+                      const key = track.analysis!.key;
+                      return [`${key.root}-${key.mode}`, `${key.name} (${key.camelot})`] as const;
+                    })).values()].join(' + ') || 'No confident key group'}
+                  </span>
+                  <small>Same key, relative major/minor, or neighboring Camelot keys · average key confidence {suggestedKeyConfidence}%. Keys are never transposed.</small>
+                  {suggestedTracks.length < 2 && (
+                    <small>
+                      {suggestedTracks.length === 0
+                        ? 'Key confidence is too low to recommend a group; check the detected keys before filtering.'
+                        : 'No compatible pair was found; add a track with a matching, relative, or neighboring key.'}
+                    </small>
+                  )}
+                </div>
+                <label className="key-recommendation-toggle">
+                  <input
+                    type="checkbox"
+                    checked={compatibleOnly}
+                    disabled={suggestedTracks.length < 2}
+                    onChange={(event) => setCompatibleOnly(event.target.checked)}
+                  />
+                  <span>Mix suggested tracks only</span>
+                </label>
+              </div>
             )}
 
             {tracks.length === 0 && (
@@ -472,20 +552,24 @@ function App() {
                   <span className="field-label">Transition length</span>
                   <div className="mini-pills">
                     {([
-                      ['short', '4 beats'],
-                      ['classic', '8 beats'],
-                      ['extended', '16 beats'],
-                    ] as const).map(([id, name]) => (
+                      [4, '4 beats'],
+                      [8, '8 beats'],
+                      [16, '16 beats'],
+                      [32, '32 beats'],
+                      [64, '64 beats'],
+                      [128, '128 beats'],
+                    ] as const).map(([beats, name]) => (
                       <button
-                        key={id}
+                        key={beats}
                         type="button"
-                        className={`mini-pill ${settings.transition === id ? 'active' : ''}`}
-                        onClick={() => setSettings((p) => ({ ...p, transition: id }))}
+                        className={`mini-pill ${settings.transition === beats ? 'active' : ''}`}
+                        onClick={() => setSettings((p) => ({ ...p, transition: beats }))}
                       >
                         {name}
                       </button>
                     ))}
                   </div>
+                  <p className="duration-help">Long blends may select fewer tracks to keep the mix at two decks max.</p>
                 </label>
               </div>
 
@@ -503,7 +587,7 @@ function App() {
                   className="range"
                 />
                 <div className="range-scale"><span>3 min</span><span>30 min</span></div>
-                <p className="duration-help">This is a target, not a loop. The mix can be shorter if the tracks don't contain enough usable audio.</p>
+                <p className="duration-help">Beat-aligned phrases are looped when needed to meet the target duration.</p>
               </label>
 
               <div className="field-row-2">
@@ -537,7 +621,7 @@ function App() {
                 type="button"
                 className={`btn-generate ${isRendering ? 'is-working' : ''}`}
                 onClick={handleGenerate}
-                disabled={isRendering || analyzing || readyTracks.length < 2}
+                disabled={isRendering || analyzing || mixTracks.length < 2}
               >
                 <span className="btn-generate-glow" />
                 <span className="btn-generate-inner">
@@ -560,11 +644,13 @@ function App() {
                 </span>
               </button>
               <p className="generate-note">
-                {readyTracks.length < 2
-                  ? 'Add at least 2 tracks to generate a mix.'
+                {mixTracks.length < 2
+                  ? compatibleOnly
+                    ? 'The suggested key-compatible set needs at least 2 tracks.'
+                    : 'Add at least 2 tracks to generate a mix.'
                   : versions.length
                     ? `${versions.length} version${versions.length === 1 ? '' : 's'} saved · generate again for a different track order and phrase selection.`
-                    : `Ready to mix ${readyTracks.length} tracks with original-key phrasing & clean 2-deck transitions.`}
+                    : `Ready to mix ${mixTracks.length} tracks with original-key phrasing and beat-locked transitions.`}
               </p>
             </div>
           </section>
@@ -577,7 +663,7 @@ function App() {
               <h2 className="panel-title">The final set</h2>
               <p className="panel-sub">
                 {plan
-                  ? `Version ${activeVersion?.number} · ${plan.layerCount} tracks · ${plan.events.length} mix cues · ${plan.transitionBeats}-beat EQ transitions · ${formatTime(plan.totalDuration)} mix (target ${formatTime(plan.targetDuration)}) · ${plan.targetBpm} BPM · original keys`
+                  ? `Version ${activeVersion?.number} · ${plan.layerCount} tracks · ${plan.events.length} cues · ${plan.transitionBeats}-beat transitions · ${plan.layers.filter((layer) => layer.looped).length} looped decks · ${formatTime(plan.totalDuration)} · ${plan.targetBpm} BPM · beat error ${plan.beatLockErrorPercent.toFixed(2)}%`
                   : 'Your generated mix will appear here.'}
               </p>
             </div>
@@ -607,15 +693,30 @@ function App() {
                   ))}
                 </div>
               )}
-              {plan.totalDuration < plan.targetDuration - 30 && (
-                <p className="duration-warning" role="status">
-                  Target: {formatTime(plan.targetDuration)}. This version is {formatTime(plan.totalDuration)} because there isn't enough usable source audio to reach the target without looping or stretching tracks. Add more audio for a longer set.
+              {plan.layers.some((layer) => layer.looped) && (
+                <p className="loop-note" role="status">
+                  Short source sections are being reused as beat-locked phrase loops to reach the {formatTime(plan.targetDuration)} target.
+                </p>
+              )}
+              {plan.excludedTrackIds.length > 0 && (
+                <p className="sync-note" role="status">
+                  {plan.excludedTrackIds.length} track{plan.excludedTrackIds.length === 1 ? '' : 's'} omitted because their BPM falls outside the common ±8% pitch-fader sync range.
+                </p>
+              )}
+              {plan.transitionExcludedTrackIds.length > 0 && (
+                <p className="sync-note" role="status">
+                  {plan.transitionExcludedTrackIds.length} track{plan.transitionExcludedTrackIds.length === 1 ? '' : 's'} left out so the {plan.transitionBeats}-beat blends can finish before the next deck enters.
+                </p>
+              )}
+              {plan.beatLockErrorPercent > 0.05 && (
+                <p className="sync-note sync-note-warning" role="status">
+                  Some included BPMs cannot be locked to one shared tempo within ±8% without stronger pitch changes. Add tracks with closer BPMs for tighter sync.
                 </p>
               )}
               <SetMap plan={plan} playhead={playhead} />
               <div className="timeline">
                 <div className="timeline-caption">
-                  <span>Deck lanes · tracks overlap only during short EQ transitions</span>
+                  <span>Deck lanes · overlap only during selected EQ transitions</span>
                   <span className="timeline-eq-key"><b>Equal-power</b> crossfade · <b>EQ bass swap</b> · <b>bar-locked</b></span>
                 </div>
                 <div className="timeline-lanes-wrap">
@@ -665,7 +766,8 @@ function App() {
                       <span className="legend-dot" style={{ background: makeIdColor(t.id) }} />
                       <span className="legend-name">{t.name}</span>
                       <span className="legend-time">
-                        {'orig key'} · {plays} run{plays > 1 ? 's' : ''}
+                        original key · {plays} run{plays > 1 ? 's' : ''}
+                        {plan.layers.some((layer) => layer.trackId === t.id && layer.looped) ? ' · phrase loop' : ''}
                       </span>
                     </div>
                   );
@@ -719,7 +821,7 @@ function App() {
                 </div>
               </div>
               <p className="result-empty-title">No mix yet</p>
-              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy keeps the original keys, aligns the beats, and layers your tracks with short 2-deck transitions.</p>
+              <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy keeps original keys, locks phrase transitions to the beat grid, and loops sections when needed to meet the target length.</p>
             </div>
           )}
         </section>

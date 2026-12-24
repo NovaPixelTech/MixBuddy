@@ -1,5 +1,5 @@
 /**
- * Musical key (chroma) detection + harmonic transposition helpers.
+ * Musical key (chroma) detection and harmonic compatibility helpers.
  * Uses a Krumhansl-Schmuckler style correlation against major/minor profiles.
  */
 
@@ -40,11 +40,17 @@ export function camelotFor(root: number, mode: 'major' | 'minor'): string {
   return mode === 'major' ? CAMELOT_MAJOR[r] : CAMELOT_MINOR[r];
 }
 
-/** Shortest signed semitone distance in [-6, 6]. */
-export function shortestSemitones(from: number, to: number): number {
-  let d = ((to - from) % 12 + 12) % 12;
-  if (d > 6) d -= 12;
-  return d;
+/** Standard harmonic-mixing compatibility: same key, relative key, or a
+ * neighboring Camelot number on the same major/minor ring. No transposition. */
+export function areKeysCompatible(a: MusicalKey, b: MusicalKey): boolean {
+  if (a.root === b.root && a.mode === b.mode) return true;
+  const aNumber = Number.parseInt(a.camelot, 10);
+  const bNumber = Number.parseInt(b.camelot, 10);
+  const aRing = a.camelot.slice(-1);
+  const bRing = b.camelot.slice(-1);
+  if (aNumber === bNumber && aRing !== bRing) return true;
+  const distance = Math.abs(aNumber - bNumber);
+  return aRing === bRing && (distance === 1 || distance === 11);
 }
 
 /**
@@ -161,14 +167,6 @@ export function detectKeyAndBands(
     bands: { low: l / sum, mid: m / sum, high: h / sum },
     bandCurve: { low: lowCurve, mid: midCurve, high: highCurve },
   };
-}
-
-/** Semitone shift needed to bring a detected key into the target key/scale. */
-export function harmonicShift(from: MusicalKey, target: MusicalKey): number {
-  let effectiveRoot = from.root;
-  if (from.mode === 'major' && target.mode === 'minor') effectiveRoot = (from.root + 9) % 12;
-  if (from.mode === 'minor' && target.mode === 'major') effectiveRoot = (from.root + 3) % 12;
-  return shortestSemitones(effectiveRoot, target.root);
 }
 
 /** In-place iterative radix-2 FFT (real input in re, imaginary in im). */
