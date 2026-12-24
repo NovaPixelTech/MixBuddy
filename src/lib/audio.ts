@@ -306,7 +306,6 @@ type PreparedInfo = {
   duration: number; // prepared buffer duration
   u0: number; // first beat in prepared buffer time
   pu: number; // beat period in prepared buffer time
-  gain: number; // loudness normalisation
   bandEnergy: (u: number, band: 'energy' | 'low' | 'high') => number;
 };
 
@@ -346,14 +345,22 @@ function median(values: number[]): number {
   return s[Math.floor(s.length / 2)] ?? 120;
 }
 
-function loudnessGain(buffer: AudioBuffer | undefined): number {
+function loudnessGain(
+  buffer: AudioBuffer | undefined,
+  startAt = 0,
+  endAt = buffer?.duration ?? 0,
+): number {
   if (!buffer) return 1;
-  const stride = Math.max(1, Math.floor(buffer.length / 120000));
+  const start = clamp(Math.floor(startAt * buffer.sampleRate), 0, Math.max(0, buffer.length - 1));
+  const end = clamp(Math.ceil(endAt * buffer.sampleRate), start + 1, buffer.length);
+  const stride = Math.max(1, Math.floor((end - start) / 120000));
   let sum = 0, peak = 0, count = 0;
   if (typeof buffer.getChannelData !== 'function') return 1;
   for (let c = 0; c < Math.min(2, buffer.numberOfChannels); c++) {
     const data = buffer.getChannelData(c);
-    for (let i = 0; i < data.length; i += stride) {
+    const channelStart = clamp(start, 0, Math.max(0, data.length - 1));
+    const channelEnd = clamp(end, channelStart + 1, data.length);
+    for (let i = channelStart; i < channelEnd; i += stride) {
       const v = data[i];
       sum += v * v;
       peak = Math.max(peak, Math.abs(v));
@@ -430,7 +437,6 @@ function createPreparedInfos(ready: Track[]): {
       duration,
       u0,
       pu,
-      gain: loudnessGain(t.buffer),
       bandEnergy: (u: number, band: 'energy' | 'low' | 'high') => sample(
         band === 'low' ? a.beatMap.lowCurve : band === 'high' ? a.beatMap.highCurve : a.beatMap.energyCurve,
         u,
@@ -735,25 +741,34 @@ export function buildLayeredMixPlan(tracks: Track[], settings: MixSettings, vari
   events.sort((a, b) => a.at - b.at);
 
   const totalDuration = runs.reduce((m, r) => Math.max(m, r.endAt), 0);
-  const layers: MixLayer[] = runs.map((r, i) => ({
-    id: `${r.info.track.id}-${i}`,
-    trackId: r.info.track.id,
-    startAt: Math.round(r.startAt * 1000) / 1000,
-    endAt: Math.round(r.endAt * 1000) / 1000,
-    inAt: Math.round(r.inAt * 1000) / 1000,
-    rate: Math.round(r.info.rate * 1000000) / 1000000,
-    looped: r.looped,
-    loopEnd: r.loopEnd !== undefined ? Math.round(r.loopEnd * 1000) / 1000 : undefined,
-    band: 'full',
-    gain: Math.round(r.info.gain * 1000) / 1000,
-    fadeIn: Math.round(r.fadeIn * 1000) / 1000,
-    fadeOut: Math.round(r.fadeOut * 1000) / 1000,
-    introSweep: r.introSweep,
-    outroSweep: r.outroSweep,
-    bassSwapIn: r.bassSwapIn,
-    bassSwapOut: r.bassSwapOut,
-    bassSwapAt: r.bassSwapAt !== undefined ? Math.round(r.bassSwapAt * 1000) / 1000 : undefined,
-  }));
+  const layers: MixLayer[] = runs.map((r, i) => {
+    // Match the exact selected material (or its repeated phrase), not the
+    // whole source file, so a quiet/loud section does not jump at handover.
+    const sourceNeeded = Math.max(0, (r.endAt - r.startAt) * r.info.rate);
+    const sourceToMeasure = r.looped && r.loopEnd !== undefined
+      ? r.loopEnd - r.inAt
+      : Math.min(sourceNeeded, r.info.duration - r.inAt);
+    const gain = loudnessGain(r.info.track.buffer, r.inAt, r.inAt + sourceToMeasure);
+    return {
+      id: `${r.info.track.id}-${i}`,
+      trackId: r.info.track.id,
+      startAt: Math.round(r.startAt * 1000) / 1000,
+      endAt: Math.round(r.endAt * 1000) / 1000,
+      inAt: Math.round(r.inAt * 1000) / 1000,
+      rate: Math.round(r.info.rate * 1000000) / 1000000,
+      looped: r.looped,
+      loopEnd: r.loopEnd !== undefined ? Math.round(r.loopEnd * 1000) / 1000 : undefined,
+      band: 'full',
+      gain: Math.round(gain * 1000) / 1000,
+      fadeIn: Math.round(r.fadeIn * 1000) / 1000,
+      fadeOut: Math.round(r.fadeOut * 1000) / 1000,
+      introSweep: r.introSweep,
+      outroSweep: r.outroSweep,
+      bassSwapIn: r.bassSwapIn,
+      bassSwapOut: r.bassSwapOut,
+      bassSwapAt: r.bassSwapAt !== undefined ? Math.round(r.bassSwapAt * 1000) / 1000 : undefined,
+    };
+  });
 
   // Arrangement energy curve for the set map
   const buckets = 64;
@@ -829,10 +844,13 @@ export async function renderLayeredMix(
   const length = Math.max(1, Math.ceil(plan.totalDuration * sampleRate));
   const offline = new OfflineAudioContext(2, length, sampleRate);
 
-  const subFilter = offline.createBiquadFilter();
-  subFilter.type = 'highpass';
-  subFilter.frequency.value = 26;
-  subFilter.Q.value = 0.707;
+  // One shared neutral master EQ is applied after every deck. Deck-specific
+  // filters below are temporary transition cues; active decks share the same
+  // passband during normal playback.
+  const masterEq = offline.createBiquadFilter();
+  masterEq.type = 'highpass';
+  masterEq.frequency.value = 26;
+  masterEq.Q.value = 0.707;
 
   const glue = offline.createDynamicsCompressor();
   glue.threshold.value = -12;
@@ -844,7 +862,7 @@ export async function renderLayeredMix(
   const masterTrim = offline.createGain();
   masterTrim.gain.value = 0.9;
 
-  subFilter.connect(glue);
+  masterEq.connect(glue);
   glue.connect(masterTrim);
   masterTrim.connect(offline.destination);
 
@@ -914,7 +932,7 @@ export async function renderLayeredMix(
     source.connect(lowpass);
     lowpass.connect(highpass);
     highpass.connect(gain);
-    gain.connect(subFilter);
+    gain.connect(masterEq);
 
     const start = Math.max(0, layer.startAt);
     const dur = Math.max(0.1, layer.endAt - layer.startAt);
