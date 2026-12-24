@@ -14,6 +14,7 @@ import {
   uid,
 } from './lib/audio';
 import { suggestCompatibleKeyGroup } from './lib/key';
+import { disposeVocalRemovalWorker, makeInstrumentalWav } from './lib/vocalRemoval';
 
 const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
@@ -40,6 +41,14 @@ type MixVersion = {
   duration: number;
 };
 
+type VocalRemovalOutput = {
+  url: string;
+  filename: string;
+  sourceName: string;
+  duration: number;
+  target: 'track' | 'mix';
+};
+
 const MAX_SAVED_VERSIONS = 6;
 
 function App() {
@@ -48,6 +57,12 @@ function App() {
   const [compatibleOnly, setCompatibleOnly] = useState(false);
   const [versions, setVersions] = useState<MixVersion[]>([]);
   const [activeVersionId, setActiveVersionId] = useState<string | null>(null);
+  const [vocalTarget, setVocalTarget] = useState<'track' | 'mix'>('track');
+  const [vocalTrackId, setVocalTrackId] = useState('');
+  const [vocalOutput, setVocalOutput] = useState<VocalRemovalOutput | null>(null);
+  const [vocalProgress, setVocalProgress] = useState(0);
+  const [vocalMessage, setVocalMessage] = useState('');
+  const [isRemovingVocals, setIsRemovingVocals] = useState(false);
 
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -59,6 +74,7 @@ function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const vocalOutputUrlRef = useRef<string | null>(null);
   const versionUrlsRef = useRef(new Set<string>());
   const versionCounterRef = useRef(0);
   const generationTokenRef = useRef(0);
@@ -84,6 +100,7 @@ function App() {
   const activeVersion = versions.find((version) => version.id === activeVersionId) ?? null;
   const plan = activeVersion?.plan ?? null;
   const mixUrl = activeVersion?.url ?? null;
+  const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -96,6 +113,11 @@ function App() {
     return () => {
       for (const url of urls) URL.revokeObjectURL(url);
     };
+  }, []);
+
+  useEffect(() => () => {
+    if (vocalOutputUrlRef.current) URL.revokeObjectURL(vocalOutputUrlRef.current);
+    disposeVocalRemovalWorker();
   }, []);
 
   const clearGeneratedVersions = useCallback(() => {
@@ -292,6 +314,94 @@ function App() {
     document.body.appendChild(a);
     a.click();
     a.remove();
+  };
+
+  const handleRemoveVocals = async () => {
+    if (isRemovingVocals) return;
+    const sourceName = vocalTarget === 'track'
+      ? selectedVocalTrack?.name
+      : `Final mix · Version ${activeVersion?.number ?? ''}`.trim();
+    if (vocalTarget === 'track' && !selectedVocalTrack?.buffer) {
+      showToast('Choose a ready imported track first.');
+      return;
+    }
+    if (vocalTarget === 'mix' && !mixUrl) {
+      showToast('Generate or select a finished mix first.');
+      return;
+    }
+
+    setIsRemovingVocals(true);
+    setVocalProgress(0);
+    setVocalMessage(vocalTarget === 'mix' ? 'Loading the finished mix locally…' : 'Preparing the imported track…');
+    setVocalOutput(null);
+    if (vocalOutputUrlRef.current) {
+      URL.revokeObjectURL(vocalOutputUrlRef.current);
+      vocalOutputUrlRef.current = null;
+    }
+    try {
+      let sourceBuffer = selectedVocalTrack?.buffer;
+      if (vocalTarget === 'mix' && mixUrl) {
+        const response = await fetch(mixUrl);
+        if (!response.ok) throw new Error('Could not read the selected mix for vocal separation.');
+        const file = new File([await response.blob()], `mix-version-${activeVersion?.number ?? 1}.mp3`, {
+          type: 'audio/mpeg',
+        });
+        sourceBuffer = await decodeFile(file);
+      }
+      if (!sourceBuffer) throw new Error('The selected audio could not be decoded.');
+
+      const instrumental = await makeInstrumentalWav(sourceBuffer, (progress, message) => {
+        setVocalProgress(progress);
+        setVocalMessage(message);
+      });
+      const url = URL.createObjectURL(instrumental);
+      if (vocalOutputUrlRef.current) URL.revokeObjectURL(vocalOutputUrlRef.current);
+      vocalOutputUrlRef.current = url;
+      const safeName = (sourceName || 'mixbuddy-audio')
+        .replace(/[<>:"/\\|?*]/g, '-')
+        .split('')
+        .filter((character) => character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127)
+        .join('')
+        .trim();
+      const output = {
+        url,
+        filename: `${safeName || 'mixbuddy-audio'}-instrumental.wav`,
+        sourceName: sourceName || 'Selected audio',
+        duration: sourceBuffer.duration,
+        target: vocalTarget,
+      };
+      setVocalOutput(output);
+      setVocalProgress(1);
+      setVocalMessage('Instrumental ready · audio stayed on this device');
+      showToast('Instrumental export is ready.');
+    } catch (error) {
+      console.error(error);
+      const message = error instanceof Error ? error.message : 'Vocal separation failed.';
+      setVocalMessage(message);
+      showToast(message);
+    } finally {
+      setIsRemovingVocals(false);
+    }
+  };
+
+  const downloadInstrumental = () => {
+    if (!vocalOutput) return;
+    const link = document.createElement('a');
+    link.href = vocalOutput.url;
+    link.download = vocalOutput.filename;
+    link.click();
+  };
+
+  const addInstrumentalToTracks = async () => {
+    if (!vocalOutput || vocalOutput.target !== 'track') return;
+    try {
+      const response = await fetch(vocalOutput.url);
+      if (!response.ok) throw new Error('Could not read the generated instrumental.');
+      const file = new File([await response.blob()], vocalOutput.filename, { type: 'audio/wav' });
+      void processFiles([file]);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not add the instrumental to your tracks.');
+    }
   };
 
   const totalDuration = readyTracks.reduce((acc, t) => acc + (t.analysis?.duration || 0), 0);
@@ -805,6 +915,105 @@ function App() {
               <p className="result-empty-text">Import your tracks, pick a vibe, and hit <strong>Generate DJ Mix</strong>. MixBuddy keeps original keys, locks phrase transitions to the beat grid, and loops sections when needed to meet the target length.</p>
             </div>
           )}
+        </section>
+
+        <section className="panel panel-vocal-remover">
+          <div className="panel-head">
+            <div>
+              <p className="panel-step">04 / Optional stem processing</p>
+              <h2 className="panel-title">Vocal remover</h2>
+              <p className="panel-sub">Create a vocal-reduced instrumental from one imported track or the selected finished mix.</p>
+            </div>
+          </div>
+
+          <div className="vocal-targets" role="group" aria-label="Choose audio for vocal removal">
+            <button
+              type="button"
+              className={`vocal-target ${vocalTarget === 'track' ? 'active' : ''}`}
+              aria-pressed={vocalTarget === 'track'}
+              disabled={isRemovingVocals || readyTracks.length === 0}
+              onClick={() => setVocalTarget('track')}
+            >
+              <strong>Imported track</strong>
+              <small>Separate one source track</small>
+            </button>
+            <button
+              type="button"
+              className={`vocal-target ${vocalTarget === 'mix' ? 'active' : ''}`}
+              aria-pressed={vocalTarget === 'mix'}
+              disabled={isRemovingVocals || !mixUrl}
+              onClick={() => setVocalTarget('mix')}
+            >
+              <strong>Finished mix</strong>
+              <small>{activeVersion ? `Version ${activeVersion.number}` : 'Generate a mix first'}</small>
+            </button>
+          </div>
+
+          <div className="vocal-actions">
+            {vocalTarget === 'track' && (
+              <label className="field vocal-track-select">
+                <span className="field-label">Source track</span>
+                <select
+                  className="vocal-select"
+                  value={selectedVocalTrack?.id ?? ''}
+                  disabled={isRemovingVocals || readyTracks.length === 0}
+                  onChange={(event) => setVocalTrackId(event.target.value)}
+                >
+                  {readyTracks.map((track) => <option key={track.id} value={track.id}>{track.name}</option>)}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              className={`btn-secondary vocal-run-button ${isRemovingVocals ? 'is-working' : ''}`}
+              onClick={() => void handleRemoveVocals()}
+              disabled={isRemovingVocals || (vocalTarget === 'track' ? !selectedVocalTrack?.buffer : !mixUrl)}
+            >
+              {isRemovingVocals ? (
+                <>
+                  <span className="spinner" />
+                  Separating vocals…
+                </>
+              ) : 'Remove vocals · Export instrumental WAV'}
+            </button>
+          </div>
+
+          <p className="vocal-privacy-note">
+            HTDemucs runs locally in a background worker; your audio is never uploaded. First use downloads the ~172 MB model and browser runtime; the model stays loaded for repeat runs during this page session. WebGPU is preferred when available; CPU processing can take longer.
+          </p>
+
+          {isRemovingVocals && (
+            <div className="vocal-progress" role="status" aria-live="polite">
+              <div className="vocal-progress-track"><span style={{ width: `${Math.max(3, vocalProgress * 100)}%` }} /></div>
+              <span>{vocalMessage}</span>
+            </div>
+          )}
+          {!isRemovingVocals && vocalMessage && (
+            <p className={`vocal-status ${vocalOutput ? 'vocal-status-ready' : 'vocal-status-error'}`} role="status">
+              {vocalMessage}
+            </p>
+          )}
+
+          {vocalOutput && (
+            <div className="vocal-output">
+              <div className="vocal-output-copy">
+                <strong>Instrumental ready</strong>
+                <span>{vocalOutput.sourceName} · {formatTime(vocalOutput.duration)} · WAV</span>
+              </div>
+              <audio className="vocal-preview" controls preload="none" src={vocalOutput.url}>
+                Your browser does not support audio playback.
+              </audio>
+              <div className="vocal-output-actions">
+                {vocalOutput.target === 'track' && (
+                  <button type="button" className="btn-secondary" onClick={() => void addInstrumentalToTracks()}>
+                    Add instrumental to tracks
+                  </button>
+                )}
+                <button type="button" className="btn-secondary" onClick={downloadInstrumental}>Download WAV</button>
+              </div>
+            </div>
+          )}
+          <p className="vocal-caveat">The original track or mix is unchanged. Long mixes can use substantial device memory; AI separation can leave faint vocal artifacts or affect instruments that overlap the vocal range.</p>
         </section>
       </main>
 
