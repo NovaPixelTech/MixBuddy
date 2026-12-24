@@ -53,6 +53,40 @@ export function areKeysCompatible(a: MusicalKey, b: MusicalKey): boolean {
   return aRing === bRing && (distance === 1 || distance === 11);
 }
 
+/** Pick the largest compatible key group. Low-confidence detections remain
+ * tentative candidates so matching labels are not silently discarded. */
+export function suggestCompatibleKeyGroup(
+  candidates: Array<{ id: string; key: MusicalKey }>,
+): Set<string> {
+  const keyedTracks = candidates;
+  const uniqueKeys = [...new Map(keyedTracks.map(({ key }) => [
+    `${key.root}-${key.mode}`,
+    key,
+  ] as const)).values()];
+  if (!uniqueKeys.length) return new Set();
+
+  let bestIds = new Set<string>();
+  let bestConfidence = -1;
+  for (let i = 0; i < uniqueKeys.length; i++) {
+    for (let j = i; j < uniqueKeys.length; j++) {
+      if (!areKeysCompatible(uniqueKeys[i], uniqueKeys[j])) continue;
+      const selectedKeys = new Set([
+        `${uniqueKeys[i].root}-${uniqueKeys[i].mode}`,
+        `${uniqueKeys[j].root}-${uniqueKeys[j].mode}`,
+      ]);
+      const selected = keyedTracks.filter(({ key }) =>
+        selectedKeys.has(`${key.root}-${key.mode}`),
+      );
+      const confidence = selected.reduce((sum, item) => sum + item.key.confidence, 0) / selected.length;
+      if (selected.length > bestIds.size || (selected.length === bestIds.size && confidence > bestConfidence)) {
+        bestIds = new Set(selected.map(({ id }) => id));
+        bestConfidence = confidence;
+      }
+    }
+  }
+  return bestIds;
+}
+
 /**
  * Detect key from a mono PCM signal, and optionally collect band energies
  * (low/mid/high) aligned with `buckets` energy buckets.

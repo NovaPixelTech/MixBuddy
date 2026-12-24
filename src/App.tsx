@@ -13,7 +13,7 @@ import {
   renderLayeredMix,
   uid,
 } from './lib/audio';
-import { areKeysCompatible } from './lib/key';
+import { suggestCompatibleKeyGroup } from './lib/key';
 
 const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
@@ -42,37 +42,6 @@ type MixVersion = {
 
 const MAX_SAVED_VERSIONS = 6;
 
-function findSuggestedTrackIds(tracks: Track[]): Set<string> {
-  const keyedTracks = tracks.filter((track) => track.analysis?.key && track.analysis.key.confidence >= 0.15);
-  const uniqueKeys = [...new Map(keyedTracks.map((track) => {
-    const key = track.analysis!.key;
-    return [`${key.root}-${key.mode}`, key] as const;
-  })).values()];
-  if (!uniqueKeys.length) return new Set();
-
-  let bestIds = new Set<string>();
-  let bestConfidence = -1;
-  for (let i = 0; i < uniqueKeys.length; i++) {
-    for (let j = i; j < uniqueKeys.length; j++) {
-      if (!areKeysCompatible(uniqueKeys[i], uniqueKeys[j])) continue;
-      const selectedKeys = new Set([
-        `${uniqueKeys[i].root}-${uniqueKeys[i].mode}`,
-        `${uniqueKeys[j].root}-${uniqueKeys[j].mode}`,
-      ]);
-      const selected = keyedTracks.filter((track) => {
-        const key = track.analysis!.key;
-        return selectedKeys.has(`${key.root}-${key.mode}`);
-      });
-      const confidence = selected.reduce((sum, track) => sum + track.analysis!.key.confidence, 0) / selected.length;
-      if (selected.length > bestIds.size || (selected.length === bestIds.size && confidence > bestConfidence)) {
-        bestIds = new Set(selected.map((track) => track.id));
-        bestConfidence = confidence;
-      }
-    }
-  }
-  return bestIds;
-}
-
 function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [settings, setSettings] = useState<MixSettings>(DEFAULT_SETTINGS);
@@ -95,7 +64,13 @@ function App() {
   const generationTokenRef = useRef(0);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
-  const suggestedTrackIds = useMemo(() => findSuggestedTrackIds(readyTracks), [readyTracks]);
+  const suggestedTrackIds = useMemo(
+    () => suggestCompatibleKeyGroup(readyTracks.flatMap((track) => {
+      const key = track.analysis?.key;
+      return key ? [{ id: track.id, key }] : [];
+    })),
+    [readyTracks],
+  );
   const suggestedTracks = useMemo(
     () => readyTracks.filter((track) => suggestedTrackIds.has(track.id)),
     [readyTracks, suggestedTrackIds],
@@ -103,6 +78,7 @@ function App() {
   const suggestedKeyConfidence = suggestedTracks.length
     ? Math.round(suggestedTracks.reduce((sum, track) => sum + (track.analysis?.key.confidence ?? 0), 0) / suggestedTracks.length * 100)
     : 0;
+  const lowConfidenceSuggestedCount = suggestedTracks.filter((track) => (track.analysis?.key.confidence ?? 0) < 0.15).length;
   const mixTracks = compatibleOnly ? suggestedTracks : readyTracks;
   const analyzing = tracks.some((t) => t.status === 'decoding' || t.status === 'analyzing');
   const activeVersion = versions.find((version) => version.id === activeVersionId) ?? null;
@@ -490,6 +466,11 @@ function App() {
                     })).values()].join(' + ') || 'No confident key group'}
                   </span>
                   <small>Same key, relative major/minor, or neighboring Camelot keys · average key confidence {suggestedKeyConfidence}%. Keys are never transposed.</small>
+                  {lowConfidenceSuggestedCount > 0 && (
+                    <small className="key-confidence-warning">
+                      {lowConfidenceSuggestedCount} suggested key estimate{lowConfidenceSuggestedCount === 1 ? ' is' : 's are'} below 15% confidence. This group is tentative; verify the detected keys before filtering.
+                    </small>
+                  )}
                   {suggestedTracks.length < 2 && (
                     <small>
                       {suggestedTracks.length === 0

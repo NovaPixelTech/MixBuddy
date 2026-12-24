@@ -476,6 +476,7 @@
 .key-recommendation-copy strong { color: #7cffc4; font-size: 0.78rem; }
 .key-recommendation-copy span { color: var(--text); font-size: 0.76rem; }
 .key-recommendation-copy small { color: var(--text-dim); font-size: 0.68rem; line-height: 1.4; }
+.key-recommendation-copy .key-confidence-warning { color: #e6c898; }
 .key-recommendation-toggle {
   display: flex;
   align-items: center;
