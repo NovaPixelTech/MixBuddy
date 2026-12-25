@@ -5,10 +5,11 @@ const MODEL_SEGMENT_SAMPLES = 343980;
 const MODEL_SEGMENT_OVERLAP = 0.25;
 const MODEL_SEGMENT_STRIDE = Math.floor(MODEL_SEGMENT_SAMPLES * (1 - MODEL_SEGMENT_OVERLAP));
 
+export type VocalStemMode = 'instrumental' | 'vocals';
 export type VocalRemovalProgress = (progress: number, message: string) => void;
 
 type WorkerReply =
-  | { id: number; type: 'progress'; loaded: number; total: number }
+  | { id: number; type: 'progress'; loaded: number; total: number; message?: string }
   | { id: number; type: 'loaded'; backend: string }
   | { id: number; type: 'segment'; left: ArrayBuffer; right: ArrayBuffer }
   | { id: number; type: 'error'; message: string };
@@ -52,7 +53,7 @@ function getSeparationWorker(): Worker {
 
 function sendWorkerRequest(
   type: 'load' | 'segment',
-  payload: Record<string, string | ArrayBuffer>,
+  payload: Record<string, string | ArrayBuffer | VocalStemMode>,
   transfer: Transferable[] = [],
   onProgress?: PendingRequest['onProgress'],
 ): Promise<WorkerReply> {
@@ -122,9 +123,10 @@ function interpolate(data: Float32Array, samplePosition: number): number {
   return data[from] * (1 - blend) + data[to] * blend;
 }
 
-/** Removes vocals with HTDemucs, keeping inference on-device and exporting a WAV. */
-export async function makeInstrumentalWav(
+/** Separates vocals/instrumental with HTDemucs, keeping inference on-device and exporting a WAV. */
+export async function makeSeparatedStemWav(
   buffer: AudioBuffer,
+  output: VocalStemMode,
   onProgress: VocalRemovalProgress,
 ): Promise<Blob> {
   onProgress(0.01, 'Starting local vocal-separation model…');
@@ -135,6 +137,8 @@ export async function makeInstrumentalWav(
         Math.min(0.2, 0.2 * progress.loaded / progress.total),
         `Downloading AI model · ${percent}% (${Math.round(progress.loaded / 1_048_576)} / ${Math.round(progress.total / 1_048_576)} MB)`,
       );
+    } else if (progress.message) {
+      onProgress(0.15, progress.message);
     }
   });
   if (loadReply.type !== 'loaded') throw new Error('The vocal-separation model did not initialize.');
@@ -162,12 +166,12 @@ export async function makeInstrumentalWav(
 
     const response = await sendWorkerRequest(
       'segment',
-      { left: inputLeft.buffer, right: inputRight.buffer },
+      { left: inputLeft.buffer, right: inputRight.buffer, output },
       [inputLeft.buffer, inputRight.buffer],
     );
     if (response.type !== 'segment') throw new Error('A vocal-separation segment returned no audio.');
-    const instrumentalLeft = new Float32Array(response.left);
-    const instrumentalRight = new Float32Array(response.right);
+    const outputLeft = new Float32Array(response.left);
+    const outputRight = new Float32Array(response.right);
     const hasPrevious = start > 0;
     const hasNext = start + segmentLength < totalSamples;
     const overlapSamples = MODEL_SEGMENT_SAMPLES - MODEL_SEGMENT_STRIDE;
@@ -176,8 +180,8 @@ export async function makeInstrumentalWav(
       const fadeIn = hasPrevious ? Math.min(1, i / overlapSamples) : 1;
       const fadeOut = hasNext ? Math.min(1, (segmentLength - i) / overlapSamples) : 1;
       const weight = Math.min(fadeIn, fadeOut);
-      accumulatorLeft[i] += instrumentalLeft[i] * weight;
-      accumulatorRight[i] += instrumentalRight[i] * weight;
+      accumulatorLeft[i] += outputLeft[i] * weight;
+      accumulatorRight[i] += outputRight[i] * weight;
       weights[i] += weight;
     }
 
@@ -194,9 +198,10 @@ export async function makeInstrumentalWav(
     weights.fill(0, remaining);
 
     completed++;
-    onProgress(0.2 + 0.78 * (completed / segmentCount), `Separating vocals · segment ${completed}/${segmentCount}`);
+    const action = output === 'vocals' ? 'Extracting vocals' : 'Separating vocals';
+    onProgress(0.2 + 0.78 * (completed / segmentCount), `${action} · segment ${completed}/${segmentCount}`);
   }
 
-  onProgress(0.99, 'Preparing instrumental WAV…');
+  onProgress(0.99, output === 'vocals' ? 'Preparing acapella WAV…' : 'Preparing instrumental WAV…');
   return new Blob([makeWavHeader(totalSamples), ...pcmChunks], { type: 'audio/wav' });
 }

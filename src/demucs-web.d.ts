@@ -24,7 +24,7 @@ declare module 'demucs-web' {
       sessionOptions?: Record<string, unknown>;
       onDownloadProgress?: (loaded: number, total: number) => void;
     });
-    loadModel(path: string): Promise<unknown>;
+    loadModel(pathOrBuffer: string | ArrayBuffer): Promise<unknown>;
     separate(left: Float32Array, right: Float32Array): Promise<SeparationResult>;
   }
 }

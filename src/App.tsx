@@ -14,7 +14,7 @@ import {
   uid,
 } from './lib/audio';
 import { suggestCompatibleKeyGroup } from './lib/key';
-import { disposeVocalRemovalWorker, makeInstrumentalWav } from './lib/vocalRemoval';
+import { disposeVocalRemovalWorker, makeSeparatedStemWav, type VocalStemMode } from './lib/vocalRemoval';
 
 const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
@@ -47,6 +47,7 @@ type VocalRemovalOutput = {
   sourceName: string;
   duration: number;
   target: 'track' | 'mix';
+  mode: VocalStemMode;
 };
 
 const MAX_SAVED_VERSIONS = 6;
@@ -58,6 +59,7 @@ function App() {
   const [versions, setVersions] = useState<MixVersion[]>([]);
   const [activeVersionId, setActiveVersionId] = useState<string | null>(null);
   const [vocalTarget, setVocalTarget] = useState<'track' | 'mix'>('track');
+  const [vocalOutputMode, setVocalOutputMode] = useState<VocalStemMode>('instrumental');
   const [vocalTrackId, setVocalTrackId] = useState('');
   const [vocalOutput, setVocalOutput] = useState<VocalRemovalOutput | null>(null);
   const [vocalProgress, setVocalProgress] = useState(0);
@@ -350,11 +352,11 @@ function App() {
       }
       if (!sourceBuffer) throw new Error('The selected audio could not be decoded.');
 
-      const instrumental = await makeInstrumentalWav(sourceBuffer, (progress, message) => {
+      const stemBlob = await makeSeparatedStemWav(sourceBuffer, vocalOutputMode, (progress, message) => {
         setVocalProgress(progress);
         setVocalMessage(message);
       });
-      const url = URL.createObjectURL(instrumental);
+      const url = URL.createObjectURL(stemBlob);
       if (vocalOutputUrlRef.current) URL.revokeObjectURL(vocalOutputUrlRef.current);
       vocalOutputUrlRef.current = url;
       const safeName = (sourceName || 'mixbuddy-audio')
@@ -363,17 +365,19 @@ function App() {
         .filter((character) => character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127)
         .join('')
         .trim();
-      const output = {
+      const suffix = vocalOutputMode === 'vocals' ? 'acapella' : 'instrumental';
+      const output: VocalRemovalOutput = {
         url,
-        filename: `${safeName || 'mixbuddy-audio'}-instrumental.wav`,
+        filename: `${safeName || 'mixbuddy-audio'}-${suffix}.wav`,
         sourceName: sourceName || 'Selected audio',
         duration: sourceBuffer.duration,
         target: vocalTarget,
+        mode: vocalOutputMode,
       };
       setVocalOutput(output);
       setVocalProgress(1);
-      setVocalMessage('Instrumental ready · audio stayed on this device');
-      showToast('Instrumental export is ready.');
+      setVocalMessage(`${vocalOutputMode === 'vocals' ? 'Acapella' : 'Instrumental'} ready · audio stayed on this device`);
+      showToast(`${vocalOutputMode === 'vocals' ? 'Acapella' : 'Instrumental'} export is ready.`);
     } catch (error) {
       console.error(error);
       const message = error instanceof Error ? error.message : 'Vocal separation failed.';
@@ -396,11 +400,11 @@ function App() {
     if (!vocalOutput || vocalOutput.target !== 'track') return;
     try {
       const response = await fetch(vocalOutput.url);
-      if (!response.ok) throw new Error('Could not read the generated instrumental.');
+      if (!response.ok) throw new Error('Could not read the generated audio.');
       const file = new File([await response.blob()], vocalOutput.filename, { type: 'audio/wav' });
       void processFiles([file]);
     } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Could not add the instrumental to your tracks.');
+      showToast(error instanceof Error ? error.message : 'Could not add the generated audio to your tracks.');
     }
   };
 
@@ -922,7 +926,7 @@ function App() {
             <div>
               <p className="panel-step">04 / Optional stem processing</p>
               <h2 className="panel-title">Vocal remover</h2>
-              <p className="panel-sub">Create a vocal-reduced instrumental from one imported track or the selected finished mix.</p>
+              <p className="panel-sub">Create an instrumental or acapella from one imported track or the selected finished mix.</p>
             </div>
           </div>
 
@@ -946,6 +950,29 @@ function App() {
             >
               <strong>Finished mix</strong>
               <small>{activeVersion ? `Version ${activeVersion.number}` : 'Generate a mix first'}</small>
+            </button>
+          </div>
+
+          <div className="vocal-targets vocal-mode-targets" role="group" aria-label="Choose export type">
+            <button
+              type="button"
+              className={`vocal-target ${vocalOutputMode === 'instrumental' ? 'active' : ''}`}
+              aria-pressed={vocalOutputMode === 'instrumental'}
+              disabled={isRemovingVocals}
+              onClick={() => setVocalOutputMode('instrumental')}
+            >
+              <strong>Instrumental</strong>
+              <small>Remove vocals, keep music</small>
+            </button>
+            <button
+              type="button"
+              className={`vocal-target ${vocalOutputMode === 'vocals' ? 'active' : ''}`}
+              aria-pressed={vocalOutputMode === 'vocals'}
+              disabled={isRemovingVocals}
+              onClick={() => setVocalOutputMode('vocals')}
+            >
+              <strong>Acapella</strong>
+              <small>Export vocals only</small>
             </button>
           </div>
 
@@ -974,12 +1001,12 @@ function App() {
                   <span className="spinner" />
                   Separating vocals…
                 </>
-              ) : 'Remove vocals · Export instrumental WAV'}
+              ) : (vocalOutputMode === 'vocals' ? 'Extract vocals · Export acapella WAV' : 'Remove vocals · Export instrumental WAV')}
             </button>
           </div>
 
           <p className="vocal-privacy-note">
-            HTDemucs runs locally in a background worker; your audio is never uploaded. First use downloads the ~172 MB model and browser runtime; the model stays loaded for repeat runs during this page session. WebGPU is preferred when available; CPU processing can take longer.
+            HTDemucs runs locally in a background worker; your audio is never uploaded. First use downloads the ~172 MB model and browser runtime; after that the model is reused from browser cache and memory during this page session. WebGPU is preferred when available; CPU processing can take longer.
           </p>
 
           {isRemovingVocals && (
@@ -997,7 +1024,7 @@ function App() {
           {vocalOutput && (
             <div className="vocal-output">
               <div className="vocal-output-copy">
-                <strong>Instrumental ready</strong>
+                <strong>{vocalOutput.mode === 'vocals' ? 'Acapella ready' : 'Instrumental ready'}</strong>
                 <span>{vocalOutput.sourceName} · {formatTime(vocalOutput.duration)} · WAV</span>
               </div>
               <audio className="vocal-preview" controls preload="none" src={vocalOutput.url}>
@@ -1006,10 +1033,12 @@ function App() {
               <div className="vocal-output-actions">
                 {vocalOutput.target === 'track' && (
                   <button type="button" className="btn-secondary" onClick={() => void addInstrumentalToTracks()}>
-                    Add instrumental to tracks
+                    Add {vocalOutput.mode === 'vocals' ? 'acapella' : 'instrumental'} to tracks
                   </button>
                 )}
-                <button type="button" className="btn-secondary" onClick={downloadInstrumental}>Download WAV</button>
+                <button type="button" className="btn-secondary" onClick={downloadInstrumental}>
+                  Download {vocalOutput.mode === 'vocals' ? 'acapella' : 'instrumental'} WAV
+                </button>
               </div>
             </div>
           )}

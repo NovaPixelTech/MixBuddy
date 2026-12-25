@@ -15,7 +15,7 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 - **Alternate versions** — generate multiple arrangements with the same settings, switch between saved versions, and download the selected version. Versions vary track order and phrase-aligned entry points.
 - **Beat-locked phrase looping** — if the requested duration exceeds the available source material, MixBuddy reuses aligned musical phrases with AudioBufferSource loop points to meet the target without time-stretching.
 - **Harmonic suggestions** — recommends the largest compatible key group using same-key, relative major/minor, and adjacent Camelot relationships; optionally mix only that group.
-- **Local AI vocal removal** — HTDemucs v4 separates a selected imported track or finished mix in a background worker and exports the instrumental as WAV. The model is loaded on demand; audio is never uploaded.
+- **Local AI vocal removal** — HTDemucs v4 separates a selected imported track or finished mix in a background worker and exports either an instrumental or an acapella (vocals only) as WAV. The model is loaded on demand and reused from browser cache; audio is never uploaded.
 - **Real DJ techniques** — equal-power crossfades, smooth EQ bass swap (low-end handover on the beat grid), filter opening on intros, filter close on outros, all scheduled on an `OfflineAudioContext`.
 - **Consistent mastering** — loudness is matched using the actual selected section or loop phrase, every deck feeds the same neutral master high-pass and compression, and the final mix is peak-normalised to -1 dBFS. Per-deck EQ automation is limited to transition / intro / outro cues; normal deck playback uses the same passband.
 - **Visual set map & lane timeline** — energy curve with mix-event markers, deck count badges, and a per-track lane view.
@@ -27,7 +27,7 @@ React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContex
 
 ### Vocal-removal model and attribution
 
-The app loads the HTDemucs embedded ONNX model on demand from a pinned Hugging Face revision; the model file is not bundled with MixBuddy. The upstream [Demucs project](https://github.com/facebookresearch/demucs) and [demucs-web converter](https://github.com/timcsy/demucs-web) are MIT-licensed. An MIT license notice for the same embedded model is available in this [model mirror](https://huggingface.co/notabilia/uvr5-models/blob/94440723d4f98c98e1b767f7a20786a99e651ca3/htdemucs_embedded.LICENSE). The model was trained using third-party music datasets; the app does not make a legal determination about those datasets' terms.
+The app loads the HTDemucs embedded ONNX model on demand from a pinned Hugging Face revision; the model file is not bundled with MixBuddy. After the first download it is stored in the browser Cache Storage and reused on later runs (subject to browser storage limits/settings). The upstream [Demucs project](https://github.com/facebookresearch/demucs) and [demucs-web converter](https://github.com/timcsy/demucs-web) are MIT-licensed. An MIT license notice for the same embedded model is available in this [model mirror](https://huggingface.co/notabilia/uvr5-models/blob/94440723d4f98c98e1b767f7a20786a99e651ca3/htdemucs_embedded.LICENSE). The model was trained using third-party music datasets; the app does not make a legal determination about those datasets' terms.
 
 ## Run locally
 
