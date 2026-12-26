@@ -4,12 +4,21 @@ type VocalStemMode = 'instrumental' | 'vocals';
 
 type WorkerRequest =
   | { id: number; type: 'load'; modelUrl: string }
-  | { id: number; type: 'segment'; left: ArrayBuffer; right: ArrayBuffer; output: VocalStemMode };
+  | { id: number; type: 'segment'; left: ArrayBuffer; right: ArrayBuffer; output: VocalStemMode }
+  | { id: number; type: 'segment-stems'; left: ArrayBuffer; right: ArrayBuffer };
 
 type WorkerReply =
   | { id: number; type: 'progress'; loaded: number; total: number; message?: string }
   | { id: number; type: 'loaded'; backend: string }
   | { id: number; type: 'segment'; left: ArrayBuffer; right: ArrayBuffer }
+  | {
+      id: number;
+      type: 'stems';
+      vocalsLeft: ArrayBuffer; vocalsRight: ArrayBuffer;
+      drumsLeft: ArrayBuffer; drumsRight: ArrayBuffer;
+      bassLeft: ArrayBuffer; bassRight: ArrayBuffer;
+      otherLeft: ArrayBuffer; otherRight: ArrayBuffer;
+    }
   | { id: number; type: 'error'; message: string };
 
 const MODEL_CACHE_NAME = 'mixbuddy-demucs-model-v1';
@@ -299,6 +308,30 @@ worker.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     const left = new Float32Array(request.left);
     const right = new Float32Array(request.right);
     const stems = await processor.separate(left, right);
+
+    if (request.type === 'segment-stems') {
+      const asArrayBuffer = (value: ArrayBufferLike): ArrayBuffer => value as ArrayBuffer;
+      const buffers = [
+        asArrayBuffer(stems.vocals.left.buffer), asArrayBuffer(stems.vocals.right.buffer),
+        asArrayBuffer(stems.drums.left.buffer), asArrayBuffer(stems.drums.right.buffer),
+        asArrayBuffer(stems.bass.left.buffer), asArrayBuffer(stems.bass.right.buffer),
+        asArrayBuffer(stems.other.left.buffer), asArrayBuffer(stems.other.right.buffer),
+      ];
+      reply({
+        id: request.id,
+        type: 'stems',
+        vocalsLeft: asArrayBuffer(stems.vocals.left.buffer),
+        vocalsRight: asArrayBuffer(stems.vocals.right.buffer),
+        drumsLeft: asArrayBuffer(stems.drums.left.buffer),
+        drumsRight: asArrayBuffer(stems.drums.right.buffer),
+        bassLeft: asArrayBuffer(stems.bass.left.buffer),
+        bassRight: asArrayBuffer(stems.bass.right.buffer),
+        otherLeft: asArrayBuffer(stems.other.left.buffer),
+        otherRight: asArrayBuffer(stems.other.right.buffer),
+      }, buffers);
+      return;
+    }
+
     const outputLeft = new Float32Array(left.length);
     const outputRight = new Float32Array(right.length);
     for (let i = 0; i < left.length; i++) {

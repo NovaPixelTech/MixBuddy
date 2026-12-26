@@ -16,16 +16,19 @@ import {
 import { suggestCompatibleKeyGroup } from './lib/key';
 import {
   buildMashupPlan,
+  chooseMashupStemPair,
   MASHUP_SAMPLE_BEATS,
   MASHUP_STYLES,
   renderMashupMp3,
   type MashupPlan,
   type MashupSettings,
 } from './lib/mashup';
+import { analyzeTrackStructures } from './lib/mashupAi';
 import {
   disposeVocalRemovalWorker,
   isMobileOrLowMemoryDevice,
   isWebKitBrowser,
+  makeTrackStems,
   makeSeparatedStemWav,
   type VocalStemMode,
 } from './lib/vocalRemoval';
@@ -161,6 +164,7 @@ function App() {
   const [activeMashupId, setActiveMashupId] = useState<string | null>(null);
   const [isMashupRendering, setIsMashupRendering] = useState(false);
   const [mashupProgress, setMashupProgress] = useState(0);
+  const [mashupMessage, setMashupMessage] = useState('');
   const [mashupIsPlaying, setMashupIsPlaying] = useState(false);
   const [mashupPlayhead, setMashupPlayhead] = useState(0);
   const [mashupDuration, setMashupDuration] = useState(0);
@@ -474,6 +478,7 @@ function App() {
     const chosen = readyTracks.filter((track) => mashupSelectedIds.includes(track.id));
     setIsMashupRendering(true);
     setMashupProgress(0);
+    setMashupMessage('Choosing a host and guest role…');
     audioRef.current?.pause();
     setIsPlaying(false);
     mashupAudioRef.current?.pause();
@@ -481,9 +486,54 @@ function App() {
     const token = ++mashupGenerationTokenRef.current;
     try {
       const variation = mashupCounterRef.current;
-      const nextPlan = buildMashupPlan(chosen, mashupSelectedIds, mashupSettings, variation);
+      let prepared = [...chosen];
+      const pair = chooseMashupStemPair(chosen, mashupSettings, variation);
+      if (pair && !isConstrainedDevice) {
+        const preparedById = new Map(prepared.map((track) => [track.id, track]));
+        try {
+          setMashupMessage('Analyzing verse, chorus and bridge sections locally…');
+          const structured = await analyzeTrackStructures([pair.host, pair.guest], (progress, message) => {
+            setMashupProgress(Math.min(0.2, 0.02 + progress * 0.5));
+            setMashupMessage(message);
+          });
+          for (const track of structured) preparedById.set(track.id, track);
+        } catch (error) {
+          console.warn('Local section analysis unavailable; continuing with beat-grid analysis.', error);
+          setMashupMessage('Section AI unavailable · using beat-grid fallback');
+        }
+
+        for (const id of [pair.host.id, pair.guest.id]) {
+          const track = preparedById.get(id);
+          if (!track?.buffer || track.stems) continue;
+          try {
+            setMashupMessage(`Separating stems locally · ${track.name}`);
+            const stems = await makeTrackStems(track.buffer, (progress, message) => {
+              setMashupProgress(0.2 + progress * 0.42 / 2);
+              setMashupMessage(message);
+            });
+            preparedById.set(id, { ...track, stems });
+          } catch (error) {
+            console.warn(`Could not separate ${track.name}; using full-mix fallback.`, error);
+            setMashupMessage('Stem separation unavailable · using full-mix fallback');
+          }
+        }
+        prepared = prepared.map((track) => preparedById.get(track.id) ?? track);
+        const activeStemIds = new Set([pair.host.id, pair.guest.id]);
+        prepared = prepared.map((track) => activeStemIds.has(track.id) ? track : { ...track, stems: undefined });
+        setTracks((previous) => previous.map((track) => preparedById.get(track.id) ?? track));
+      } else if (isConstrainedDevice) {
+        prepared = prepared.map((track) => ({ ...track, stems: undefined }));
+        setMashupMessage('Mobile-safe mode · using lightweight full-mix planner');
+      }
+
+      setMashupProgress(0.62);
+      setMashupMessage('Arranging section-aware phrases…');
+      const nextPlan = buildMashupPlan(prepared, mashupSelectedIds, mashupSettings, variation);
       await new Promise((r) => setTimeout(r, 40));
-      const buffer = await renderMashupMp3(chosen, nextPlan, (p) => setMashupProgress(p));
+      const buffer = await renderMashupMp3(prepared, nextPlan, (p) => {
+        setMashupProgress(0.62 + p * 0.38);
+        setMashupMessage('Rendering the final local mashup…');
+      });
       if (token !== mashupGenerationTokenRef.current) return;
       const url = URL.createObjectURL(buffer);
       mashupUrlsRef.current.add(url);
@@ -507,13 +557,14 @@ function App() {
       setActiveMashupId(output.id);
       setMashupDuration(nextPlan.totalDuration);
       setMashupPlayhead(0);
-      showToast(`Mashup version ${nextNumber} is ready. Generate another for a different blend.`);
+      showToast(`${nextPlan.mode === 'stem-aware' ? 'Stem-aware' : 'Full-mix'} mashup version ${nextNumber} is ready.`);
     } catch (err) {
       console.error(err);
       showToast('Something went wrong while rendering the mashup.');
     } finally {
       setIsMashupRendering(false);
       setMashupProgress(1);
+      setMashupMessage('');
     }
   };
 
@@ -1298,7 +1349,10 @@ function App() {
             <div>
               <p className="panel-step">05 / Mashup studio</p>
               <h2 className="panel-title">Build a mashup</h2>
-              <p className="panel-sub">Pick the tracks and phrase length. MixBuddy evaluates each song's mood, Camelot key and climax to lock beat-aligned samples into one frequency-carved mashup.</p>
+              <p className="panel-sub">Pick the tracks and phrase length. Desktop browsers can use local stem separation and section AI to build a host-instrumental / guest-vocal mashup; phones keep a lightweight fallback.</p>
+              <p className="mashup-ai-attribution">
+                Local section AI: <a href="https://github.com/morgan76/LinkSeg" target="_blank" rel="noreferrer">LinkSeg</a> · M. Buisson, B. McFee &amp; S. Essid · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC-BY 4.0</a>
+              </p>
             </div>
             {readyTracks.length > 0 && (
               <div className="mashup-select-actions">
@@ -1391,7 +1445,7 @@ function App() {
                     {isMashupRendering ? (
                       <>
                         <span className="spinner" />
-                        Building mashup… {Math.round(mashupProgress * 100)}%
+                        {mashupMessage || 'Building mashup…'} {Math.round(mashupProgress * 100)}%
                       </>
                     ) : analyzing ? (
                       <>
@@ -1409,7 +1463,9 @@ function App() {
                 <p className="generate-note">
                   {mashupSelectedIds.length < 2
                     ? 'Select at least 2 ready tracks to build a mashup.'
-                    : `${mashupSelectedIds.length} track${mashupSelectedIds.length === 1 ? '' : 's'} selected · rotating 4-layer cast, one bass owner, EQ frequency carving and harmonic role swaps.`}
+                    : isConstrainedDevice
+                      ? `${mashupSelectedIds.length} tracks selected · mobile-safe full-mix fallback (no heavy stem model).`
+                      : `${mashupSelectedIds.length} tracks selected · local AI chooses a host + guest, labels sections, separates stems and ranks musical phrases.`}
                 </p>
               </div>
             </>
@@ -1420,7 +1476,7 @@ function App() {
               <div className="mashup-result-head">
                 <div>
                   <h3 className="panel-title">Mashup · Version {activeMashup?.number}</h3>
-                  <p className="panel-sub">{mashupPlan.blockCount} × {mashupPlan.sampleBeats}-beat phrase blocks · {mashupPlan.targetBpm} BPM · {formatTime(mashupPlan.totalDuration)} · max {mashupPlan.maxSimultaneous} simultaneous layers</p>
+                  <p className="panel-sub">{mashupPlan.mode === 'stem-aware' ? 'Stem-aware AI arrangement' : 'Full-mix fallback'} · {mashupPlan.blockCount} × {mashupPlan.sampleBeats}-beat phrase blocks · {mashupPlan.targetBpm} BPM · {formatTime(mashupPlan.totalDuration)} · max {mashupPlan.maxSimultaneous} simultaneous layers</p>
                 </div>
                 <button className="btn-secondary" type="button" onClick={downloadMashup}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
@@ -1504,7 +1560,11 @@ function App() {
                   onPlay={() => setMashupIsPlaying(true)}
                 />
               </div>
-              <p className="vocal-caveat">Mashups are built entirely in your browser from your imported audio. Original keys are preserved via subtle pitch-fader sync (±8%) with no time-stretch; EQ carving and equal-power fades avoid clashing basslines.</p>
+              <p className="vocal-caveat">
+                {mashupPlan.mode === 'stem-aware'
+                  ? 'Stem-aware local AI arrangement: one host instrumental, one guest vocal and separate drums/bass/other stems. LinkSeg labels sections; HTDemucs never uploads audio.'
+                  : 'Mashups are built entirely in your browser from your imported audio. Original keys are preserved via subtle pitch-fader sync (±8%) with no time-stretch; mobile uses the lightweight full-mix fallback.'}
+              </p>
             </div>
           )}
         </section>

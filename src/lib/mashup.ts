@@ -1,4 +1,4 @@
-import type { MixEvent, Track } from '../types';
+import type { MixEvent, Track, TrackSection } from '../types';
 import { audioBufferToMp3, clamp, loudnessGain, makeSeamlessLoopBuffer, scheduleEqualPower } from './audio';
 import { areKeysCompatible } from './key';
 
@@ -11,6 +11,7 @@ export type MashupSettings = {
 
 export type MashupBand = 'full' | 'body' | 'bass' | 'mid' | 'high';
 export type MashupRole = 'foundation' | 'hook' | 'texture' | 'accent';
+export type MashupStem = 'full' | 'vocals' | 'drums' | 'bass' | 'other';
 
 export type MashupEqChange = {
   at: number; // mashup timeline seconds
@@ -27,6 +28,7 @@ export type MashupLayer = {
   rate: number; // pitch-fader playbackRate (no time-stretch, no key change)
   gain: number;
   band: MashupBand;
+  stem?: MashupStem;
   eqChanges: MashupEqChange[];
   fadeIn: number;
   fadeOut: number;
@@ -56,6 +58,7 @@ export type MashupPlan = {
   selectedTrackIds: string[];
   blockCount: number;
   variation: number;
+  mode: 'full-mix' | 'stem-aware';
 };
 
 const BAND_FILTERS: Record<MashupBand, { hp: number; lp: number }> = {
@@ -257,7 +260,7 @@ function assignRoles(deck: Track[], variation: number): Array<{ track: Track; ro
   return roles;
 }
 
-export function buildMashupPlan(
+function buildFullMashupPlan(
   tracks: Track[],
   selectedIds: string[],
   settings: MashupSettings,
@@ -269,6 +272,7 @@ export function buildMashupPlan(
     sampleBeats: settings.sampleBeats, style: settings.style, energyCurve: [],
     maxSimultaneous: 0, harmonyNotes: [], excludedTrackIds: [],
     selectedTrackIds: ready.map((t) => t.id), blockCount: 0, variation,
+    mode: 'full-mix',
   };
   if (ready.length < 2) return empty;
 
@@ -506,7 +510,314 @@ export function buildMashupPlan(
     maxSimultaneous: Math.max(0, ...probeTimes.map((t) => activeAt(t).length)),
     harmonyNotes, excludedTrackIds, selectedTrackIds: ready.map((t) => t.id),
     blockCount, variation: normVariation,
+    mode: 'full-mix',
   };
+}
+
+function pickSectionPhrase(
+  track: Track,
+  beats: number,
+  labels: string[],
+  role: MashupRole,
+  variation: number,
+): PhraseChoice {
+  const a = track.analysis!;
+  const period = 60 / a.bpm;
+  const bar = 4 * period;
+  const phrase = beats * period;
+  const wanted = new Set(labels.map((label) => label.toLowerCase()));
+  const sections = (track.sections ?? []).filter((section) => wanted.has(section.label.toLowerCase()));
+  const windows: TrackSection[] = sections.length
+    ? sections
+    : (track.sections ?? []).length ? track.sections! : [{ start: a.beatMap.phase, end: a.duration, label: 'full' }];
+  const candidates: PhraseChoice[] = [];
+
+  for (const section of windows) {
+    const first = Math.max(a.beatMap.phase, section.start);
+    const aligned = a.beatMap.phase + Math.max(0, Math.ceil((first - a.beatMap.phase) / bar)) * bar;
+    const last = Math.min(a.duration - bar * 0.15, section.end);
+    for (let start = aligned; start <= last + 0.01; start += bar) {
+      const stats = phraseStats(track, start, phrase);
+      let score = stats.energy * 1.15;
+      if (role === 'foundation') score += stats.low * 0.7;
+      else if (role === 'hook') score += stats.high * 0.75 + a.brightness * 0.25;
+      else score += stats.high * 0.55;
+      if (wanted.has(section.label.toLowerCase())) score += 0.9;
+      if (section.label.toLowerCase() === 'chorus') score += role === 'hook' ? 0.45 : 0.2;
+      if (section.label.toLowerCase() === 'intro' || section.label.toLowerCase() === 'outro') score -= 0.25;
+      score += 0.01 * Math.sin((start / Math.max(1, bar)) * (variation + 1.7));
+      candidates.push({
+        start,
+        climaxAt: stats.climaxAt,
+        score,
+        energy: stats.energy,
+        low: stats.low,
+        high: stats.high,
+      });
+    }
+  }
+  if (!candidates.length) return pickPhrase(track, beats, role, variation);
+  candidates.sort((left, right) => right.score - left.score);
+  const top = candidates[0].score;
+  const nearBest = candidates.filter((candidate) => candidate.score >= top - 0.12);
+  return nearBest[variation % nearBest.length];
+}
+
+/**
+ * Selects a directional pair for a stem mashup. This is deliberately not a
+ * symmetric similarity search: the host needs a stable low-end foundation and
+ * the guest needs a clean, bright vocal/melodic role.
+ */
+export function chooseMashupStemPair(
+  tracks: Track[],
+  settings: MashupSettings,
+  variation = 0,
+): { host: Track; guest: Track } | null {
+  const ready = tracks.filter((track) => track.analysis && track.buffer);
+  const candidates: Array<{ host: Track; guest: Track; score: number }> = [];
+  for (const host of ready) {
+    for (const guest of ready) {
+      if (host.id === guest.id) continue;
+      const hostAnalysis = host.analysis!;
+      const guestAnalysis = guest.analysis!;
+      const tempoDistance = Math.abs(hostAnalysis.bpm / guestAnalysis.bpm - 1);
+      const harmonic = areKeysCompatible(hostAnalysis.key, guestAnalysis.key) ? 2.2 : -1.6;
+      const tempo = tempoDistance <= 0.08 ? 1.2 - tempoDistance * 4 : -tempoDistance * 5;
+      const hostRole = hostAnalysis.bands.low * 1.35 + hostAnalysis.energy * 0.45;
+      const guestRole = guestAnalysis.brightness * 0.75 + guestAnalysis.bands.high * 0.75 + guestAnalysis.energy * 0.3;
+      const sectionBonus = (guest.sections ?? []).some((section) => section.label.toLowerCase() === 'chorus') ? 0.35 : 0;
+      const styleBonus = settings.style === 'vocal-forward' ? guestRole * 0.35 : settings.style === 'peak'
+        ? hostAnalysis.energy * 0.35 : 0;
+      candidates.push({ host, guest, score: hostRole + guestRole + harmonic + tempo + sectionBonus + styleBonus });
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((left, right) => right.score - left.score
+    || left.host.name.localeCompare(right.host.name)
+    || left.guest.name.localeCompare(right.guest.name));
+  const nearBest = candidates.slice(0, Math.min(3, candidates.length));
+  const selected = nearBest[Math.min(Math.max(0, Math.floor(variation)), nearBest.length - 1)];
+  return { host: selected.host, guest: selected.guest };
+}
+
+function buildStemAwareMashupPlan(
+  tracks: Track[],
+  selectedIds: string[],
+  settings: MashupSettings,
+  variation: number,
+): MashupPlan {
+  const ready = tracks.filter((track) => track.analysis && track.buffer);
+  const pair = chooseMashupStemPair(ready.filter((track) => track.stems), settings, variation);
+  if (!pair) return buildFullMashupPlan(tracks, selectedIds, settings, variation);
+
+  const host = pair.host;
+  const guest = pair.guest;
+  const normVariation = Math.max(0, Math.floor(variation));
+  const targetBpm = chooseTargetBpm([host, guest]);
+  const beat = 60 / targetBpm;
+  const bar = 4 * beat;
+  const roundBars = (seconds: number) => Math.max(1, Math.round(seconds / bar)) * bar;
+  const phraseDur = roundBars(settings.sampleBeats * beat);
+  const blockCount = 4 + (normVariation % 2);
+  const introEnd = roundBars(phraseDur * 0.5);
+  const buildEnd = introEnd + roundBars(phraseDur * 0.5);
+  const blocks = Array.from({ length: blockCount }, (_, index) => ({
+    startAt: buildEnd + index * phraseDur,
+    endAt: buildEnd + (index + 1) * phraseDur,
+  }));
+  const breakdownStart = buildEnd + blockCount * phraseDur;
+  const breakdownEnd = breakdownStart + roundBars(phraseDur * 0.5);
+  const finalEnd = breakdownEnd + phraseDur;
+  const outroEnd = finalEnd + Math.min(bar * 4, roundBars(phraseDur * 0.25));
+  const total = outroEnd;
+
+  const sections: MashupSection[] = [
+    { label: 'Intro · host instrumental', startAt: 0, endAt: introEnd, intensity: 0.28 },
+    { label: 'Build · guest vocal tease', startAt: introEnd, endAt: buildEnd, intensity: 0.58 },
+    ...blocks.map((block, index) => ({
+      label: index === blockCount - 1 ? 'Final drop · full stem payoff' : `Drop ${index + 1} · chorus phrase`,
+      startAt: block.startAt,
+      endAt: block.endAt,
+      intensity: index === blockCount - 1 ? 1 : 0.86 + (index % 2) * 0.05,
+    })),
+    { label: 'Breakdown · vocal spotlight', startAt: breakdownStart, endAt: breakdownEnd, intensity: 0.4 },
+    { label: 'Final drop · role locked', startAt: breakdownEnd, endAt: finalEnd, intensity: 1 },
+    { label: 'Outro · instrumental release', startAt: finalEnd, endAt: total, intensity: 0.24 },
+  ];
+
+  const layers: MashupLayer[] = [];
+  let layerIndex = 0;
+  const addLayer = (
+    track: Track,
+    role: MashupRole,
+    stem: MashupStem,
+    startAt: number,
+    endAt: number,
+    inAt: number,
+    band: MashupBand,
+    gainScale = 1,
+  ) => {
+    if (endAt - startAt < 0.05) return;
+    const a = track.analysis!;
+    const rate = rateFor(track, targetBpm);
+    const safeIn = clamp(inAt, a.beatMap.phase, Math.max(a.beatMap.phase, a.duration - 0.25));
+    const sourceNeeded = Math.max(0, (endAt - startAt) * rate);
+    const sourceAvailable = Math.max(0, a.duration - safeIn);
+    const looped = sourceNeeded > sourceAvailable + 0.02;
+    const loopEnd = looped ? loopEndFor(track, safeIn) : undefined;
+    const baseGain = stem === 'full' ? loudnessGain(track.buffer!, safeIn, Math.min(a.duration, safeIn + sourceNeeded)) : 1;
+    const stemTrim = stem === 'bass' ? 0.92 : stem === 'drums' ? 0.82 : stem === 'vocals' ? 0.94 : 0.86;
+    const fade = Math.min(beat * 0.75, (endAt - startAt) * 0.22);
+    layers.push({
+      id: `${track.id}-${stem}-${role}-${layerIndex++}`,
+      trackId: track.id,
+      role,
+      startAt: Math.round(startAt * 1000) / 1000,
+      endAt: Math.round(endAt * 1000) / 1000,
+      inAt: Math.round(safeIn * 1000) / 1000,
+      rate: Math.round(rate * 1000000) / 1000000,
+      gain: Math.round(baseGain * stemTrim * gainScale * 1000) / 1000,
+      band,
+      stem,
+      eqChanges: [],
+      fadeIn: Math.round(fade * 1000) / 1000,
+      fadeOut: Math.round(fade * 1000) / 1000,
+      looped,
+      loopEnd: loopEnd === undefined ? undefined : Math.round(loopEnd * 1000) / 1000,
+    });
+  };
+  const phrase = (
+    track: Track,
+    labels: string[],
+    role: MashupRole,
+    salt: number,
+  ) => pickSectionPhrase(track, settings.sampleBeats, labels, role, normVariation + salt).start;
+  const addHostStem = (
+    stem: MashupStem,
+    startAt: number,
+    endAt: number,
+    labels: string[],
+    band: MashupBand,
+    gain: number,
+    salt: number,
+  ) => addLayer(host, 'foundation', stem, startAt, endAt, phrase(host, labels, 'foundation', salt), band, gain);
+  const addGuestVocal = (
+    startAt: number,
+    endAt: number,
+    labels: string[],
+    gain: number,
+    salt: number,
+  ) => addLayer(guest, 'hook', 'vocals', startAt, endAt, phrase(guest, labels, 'hook', salt), 'full', gain);
+
+  addHostStem('other', 0, introEnd, ['intro', 'instrumental', 'verse'], 'body', 0.86, 0);
+  addHostStem('other', introEnd, buildEnd, ['verse', 'instrumental'], 'body', 0.9, 1);
+  addHostStem('drums', introEnd + roundBars(phraseDur * 0.25), buildEnd, ['verse', 'instrumental'], 'body', 0.72, 2);
+  addGuestVocal(buildEnd - roundBars(phraseDur * 0.25), buildEnd, ['verse', 'bridge'], 0.66, 3);
+
+  blocks.forEach((block, index) => {
+    const labels = index === blockCount - 1 || index % 2 === 0
+      ? ['chorus', 'verse', 'instrumental']
+      : ['verse', 'bridge', 'chorus'];
+    const salt = index * 4 + 4;
+    addHostStem('other', block.startAt, block.endAt, labels, 'body', 0.88, salt);
+    addHostStem('drums', block.startAt, block.endAt, labels, 'body', 0.76, salt + 1);
+    addHostStem('bass', block.startAt, block.endAt, labels, 'bass', 0.86, salt + 2);
+    addGuestVocal(block.startAt, block.endAt, index === blockCount - 1 ? ['chorus', 'verse'] : labels, 0.92, salt + 3);
+  });
+
+  addHostStem('other', breakdownStart, breakdownEnd, ['bridge', 'verse', 'instrumental'], 'body', 0.72, 40);
+  addGuestVocal(breakdownStart, breakdownEnd, ['bridge', 'verse'], 0.88, 41);
+  addHostStem('other', breakdownEnd, finalEnd, ['chorus', 'instrumental', 'verse'], 'body', 0.9, 42);
+  addHostStem('drums', breakdownEnd, finalEnd, ['chorus', 'instrumental'], 'body', 0.78, 43);
+  addHostStem('bass', breakdownEnd, finalEnd, ['chorus', 'instrumental'], 'bass', 0.9, 44);
+  addGuestVocal(breakdownEnd, finalEnd, ['chorus', 'verse'], 0.96, 45);
+  addHostStem('other', finalEnd, total, ['outro', 'instrumental', 'verse'], 'body', 0.76, 46);
+  addHostStem('drums', finalEnd, total, ['outro', 'instrumental'], 'body', 0.56, 47);
+
+  const activeAt = (time: number) => layers.filter((layer) => time >= layer.startAt && time < layer.endAt);
+  const events: MixEvent[] = [];
+  const pushEvent = (kind: MixEvent['kind'], at: number, label: string, detail: string) => {
+    events.push({
+      kind,
+      at: Math.round(at * 1000) / 1000,
+      label,
+      detail,
+      trackIds: [...new Set(activeAt(at + 0.05).map((layer) => layer.trackId))],
+      activeCount: Math.max(1, activeAt(at + 0.05).length),
+      section: 0,
+    });
+  };
+  pushEvent('intro', 0, `Intro · ${host.name}`, 'Host instrumental other stem · low-end held back');
+  pushEvent('layer-in', introEnd, `Build · ${guest.name} vocal tease`, 'Verse/bridge vocal enters only after the host is established');
+  blocks.forEach((block, index) => pushEvent(
+    'peak',
+    block.startAt,
+    index === blockCount - 1 ? 'Final drop · chorus payoff' : `Drop ${index + 1} · chorus-aligned`,
+    'One host instrumental + one guest vocal · separate bass, drums and other stems',
+  ));
+  pushEvent('breakdown', breakdownStart, 'Breakdown · vocal spotlight', 'Bass and drums leave space for the guest vocal');
+  pushEvent('bass-swap', breakdownEnd, 'Final drop · full stem payoff', 'Host bass returns under the selected chorus phrase');
+  pushEvent('outro', finalEnd, 'Outro · instrumental release', 'Guest vocal exits before the host fades');
+  events.sort((left, right) => left.at - right.at);
+
+  const syncError = Math.max(...[host, guest].map((track) =>
+    Math.abs(track.analysis!.bpm * rateFor(track, targetBpm) - targetBpm) / targetBpm * 100));
+  const harmonyNotes = [
+    `AI stem arrangement: ${guest.name} vocals over ${host.name} instrumental · LinkSeg section labels guide verse/chorus choices.`,
+    `Harmonic map: ${host.name} ${host.analysis!.key.camelot} + ${guest.name} ${guest.analysis!.key.camelot}${areKeysCompatible(host.analysis!.key, guest.analysis!.key) ? ' · compatible' : ' · non-compatible pair rejected where possible'}.`,
+    `Beat-locked ${targetBpm} BPM · ±${syncError.toFixed(1)}% pitch-fader sync · original keys, no time-stretch.`,
+    `${blockCount} × ${settings.sampleBeats}-beat chorus/verse phrases · one host bass owner · separate vocal/drums/bass/other stems.`,
+  ];
+  const excludedTrackIds = ready
+    .filter((track) => track.id !== host.id && track.id !== guest.id)
+    .map((track) => track.id);
+
+  const energyCurve: number[] = [];
+  for (let bucket = 0; bucket < 64; bucket++) {
+    const time = ((bucket + 0.5) / 64) * total;
+    let energy = 0;
+    for (const layer of layers) {
+      if (time < layer.startAt || time > layer.endAt) continue;
+      const source = layer.trackId === host.id ? host : guest;
+      const sourceTime = layer.inAt + (time - layer.startAt) * layer.rate;
+      const weight = layer.stem === 'bass' || layer.stem === 'drums' ? 0.8
+        : layer.stem === 'vocals' ? 0.78 : 0.7;
+      energy = Math.max(energy, sampleCurve(source.analysis!.beatMap.energyCurve, sourceTime, source.analysis!.duration, source.analysis!.energy) * weight);
+    }
+    energyCurve.push(clamp(energy || 0.1, 0.05, 1));
+  }
+  const probes = [0.05, introEnd, buildEnd, ...blocks.map((block) => block.startAt + 0.05), breakdownStart, breakdownEnd, finalEnd];
+  return {
+    layers,
+    events,
+    sections,
+    totalDuration: total,
+    targetBpm,
+    sampleBeats: settings.sampleBeats,
+    style: settings.style,
+    energyCurve,
+    maxSimultaneous: Math.max(0, ...probes.map((time) => activeAt(time).length)),
+    harmonyNotes,
+    excludedTrackIds,
+    selectedTrackIds: selectedIds,
+    blockCount,
+    variation: normVariation,
+    mode: 'stem-aware',
+  };
+}
+
+export function buildMashupPlan(
+  tracks: Track[],
+  selectedIds: string[],
+  settings: MashupSettings,
+  variation = 0,
+): MashupPlan {
+  const stemReady = tracks.filter((track) => track.stems && track.analysis && track.buffer);
+  if (stemReady.length >= 2) {
+    const stemPlan = buildStemAwareMashupPlan(tracks, selectedIds, settings, variation);
+    if (stemPlan.mode === 'stem-aware') return stemPlan;
+  }
+  return buildFullMashupPlan(tracks, selectedIds, settings, variation);
 }
 
 /** Offline render of a mashup plan: frequency-carved EQ roles, equal-power
@@ -539,11 +850,35 @@ export async function renderMashup(
 
   const trackMap = new Map(tracks.map((t) => [t.id, t]));
   const loopCache = new Map<string, AudioBuffer | null>();
+  const stemBufferCache = new Map<string, AudioBuffer | null>();
 
   for (let i = 0; i < plan.layers.length; i++) {
     const layer = plan.layers[i];
-    const buffer = trackMap.get(layer.trackId)?.buffer;
-    if (!buffer) continue;
+    const track = trackMap.get(layer.trackId);
+    const fullBuffer = track?.buffer;
+    if (!track || !fullBuffer) continue;
+    let buffer = fullBuffer;
+    if (layer.stem && layer.stem !== 'full') {
+      const stem = track.stems?.[layer.stem];
+      const key = `${layer.trackId}:${layer.stem}`;
+      let stemBuffer = stemBufferCache.get(key);
+      if (stemBuffer === undefined) {
+        stemBuffer = null;
+        if (stem && stem.left.length > 0 && stem.right.length > 0) {
+          const stemLength = Math.min(stem.left.length, stem.right.length);
+          stemBuffer = offline.createBuffer(2, stemLength, stem.sampleRate);
+          const left = new Float32Array(stemLength);
+          const right = new Float32Array(stemLength);
+          left.set(stem.left.subarray(0, stemLength));
+          right.set(stem.right.subarray(0, stemLength));
+          stemBuffer.copyToChannel(left, 0);
+          stemBuffer.copyToChannel(right, 1);
+        }
+        stemBufferCache.set(key, stemBuffer);
+      }
+      if (!stemBuffer) continue;
+      buffer = stemBuffer;
+    }
 
     const source = offline.createBufferSource();
     let playbackBuffer = buffer;
@@ -551,7 +886,7 @@ export async function renderMashup(
     let loopStart = layer.inAt;
     let loopEnd = layer.loopEnd;
     if (layer.looped && layer.loopEnd !== undefined) {
-      const key = `${layer.trackId}:${layer.inAt}:${layer.loopEnd}`;
+      const key = `${layer.trackId}:${layer.stem ?? 'full'}:${layer.inAt}:${layer.loopEnd}`;
       let loopBuffer = loopCache.get(key);
       if (loopBuffer === undefined) {
         loopBuffer = makeSeamlessLoopBuffer(offline, buffer, layer.inAt, layer.loopEnd);

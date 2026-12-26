@@ -1,3 +1,7 @@
+import type { StemPair, TrackStems } from '../types';
+
+export type { StemPair, TrackStems } from '../types';
+
 const MODEL_URL =
   'https://huggingface.co/timcsy/demucs-web-onnx/resolve/92e33df61cfc9eb820272aaa62d2ef6dcf4d950d/htdemucs_embedded.onnx';
 const MODEL_SAMPLE_RATE = 44100;
@@ -7,11 +11,18 @@ const MODEL_SEGMENT_STRIDE = Math.floor(MODEL_SEGMENT_SAMPLES * (1 - MODEL_SEGME
 
 export type VocalStemMode = 'instrumental' | 'vocals';
 export type VocalRemovalProgress = (progress: number, message: string) => void;
-
 type WorkerReply =
   | { id: number; type: 'progress'; loaded: number; total: number; message?: string }
   | { id: number; type: 'loaded'; backend: string }
   | { id: number; type: 'segment'; left: ArrayBuffer; right: ArrayBuffer }
+  | {
+      id: number;
+      type: 'stems';
+      vocalsLeft: ArrayBuffer; vocalsRight: ArrayBuffer;
+      drumsLeft: ArrayBuffer; drumsRight: ArrayBuffer;
+      bassLeft: ArrayBuffer; bassRight: ArrayBuffer;
+      otherLeft: ArrayBuffer; otherRight: ArrayBuffer;
+    }
   | { id: number; type: 'error'; message: string };
 
 type PendingRequest = {
@@ -21,6 +32,7 @@ type PendingRequest = {
 };
 
 const IDLE_WORKER_DISPOSE_MS = 15_000;
+const STEM_KEYS = ['vocals', 'drums', 'bass', 'other'] as const;
 
 let separationWorker: Worker | null = null;
 let idleDisposeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -91,7 +103,7 @@ function getSeparationWorker(): Worker {
 }
 
 function sendWorkerRequest(
-  type: 'load' | 'segment',
+  type: 'load' | 'segment' | 'segment-stems',
   payload: Record<string, string | ArrayBuffer | VocalStemMode>,
   transfer: Transferable[] = [],
   onProgress?: PendingRequest['onProgress'],
@@ -163,12 +175,71 @@ function interpolate(data: Float32Array, samplePosition: number): number {
   return data[from] * (1 - blend) + data[to] * blend;
 }
 
-/** Separates vocals/instrumental with HTDemucs, keeping inference on-device and exporting a WAV. */
-export async function makeSeparatedStemWav(
-  buffer: AudioBuffer,
-  output: VocalStemMode,
-  onProgress: VocalRemovalProgress,
-): Promise<Blob> {
+type Accumulator = {
+  left: Float32Array;
+  right: Float32Array;
+  weights: Float32Array;
+  leftChunks: Float32Array[];
+  rightChunks: Float32Array[];
+  total: number;
+};
+
+function makeAccumulator(): Accumulator {
+  return {
+    left: new Float32Array(MODEL_SEGMENT_SAMPLES),
+    right: new Float32Array(MODEL_SEGMENT_SAMPLES),
+    weights: new Float32Array(MODEL_SEGMENT_SAMPLES),
+    leftChunks: [],
+    rightChunks: [],
+    total: 0,
+  };
+}
+
+function pushAccumulatedChunk(acc: Accumulator, count: number): void {
+  if (count <= 0) return;
+  const left = new Float32Array(count);
+  const right = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const weight = acc.weights[i];
+    left[i] = weight > 1e-8 ? acc.left[i] / weight : 0;
+    right[i] = weight > 1e-8 ? acc.right[i] / weight : 0;
+  }
+  acc.leftChunks.push(left);
+  acc.rightChunks.push(right);
+  acc.total += count;
+  const remaining = MODEL_SEGMENT_SAMPLES - count;
+  acc.left.copyWithin(0, count, MODEL_SEGMENT_SAMPLES);
+  acc.right.copyWithin(0, count, MODEL_SEGMENT_SAMPLES);
+  acc.weights.copyWithin(0, count, MODEL_SEGMENT_SAMPLES);
+  acc.left.fill(0, remaining);
+  acc.right.fill(0, remaining);
+  acc.weights.fill(0, remaining);
+}
+
+function flattenChunks(chunks: Float32Array[], total: number): Float32Array {
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function accumulatorsToPairs(accs: Record<string, Accumulator>): Record<string, StemPair> {
+  const result: Record<string, StemPair> = {};
+  for (const [key, acc] of Object.entries(accs)) {
+    const weightTotal = acc.total;
+    result[key] = {
+      left: flattenChunks(acc.leftChunks, weightTotal),
+      right: flattenChunks(acc.rightChunks, weightTotal),
+      sampleRate: MODEL_SAMPLE_RATE,
+    };
+  }
+  return result;
+}
+
+async function loadSeparationModel(onProgress: VocalRemovalProgress): Promise<void> {
   onProgress(0.01, 'Starting local vocal-separation model…');
   const loadReply = await sendWorkerRequest('load', { modelUrl: MODEL_URL }, [], (progress) => {
     if (progress.total > 0) {
@@ -183,7 +254,95 @@ export async function makeSeparatedStemWav(
   });
   if (loadReply.type !== 'loaded') throw new Error('The vocal-separation model did not initialize.');
   onProgress(0.2, `Model ready · ${loadReply.backend}`);
+}
 
+async function separateBuffer(
+  buffer: AudioBuffer,
+  mode: 'instrumental' | 'vocals' | 'stems',
+  onProgress: VocalRemovalProgress,
+): Promise<Record<string, StemPair>> {
+  await loadSeparationModel(onProgress);
+
+  const sourceLeft = buffer.getChannelData(0);
+  const sourceRight = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : sourceLeft;
+  const totalSamples = Math.max(1, Math.round(buffer.duration * MODEL_SAMPLE_RATE));
+  const keys: string[] = mode === 'stems' ? [...STEM_KEYS] : ['output'];
+  const accumulators: Record<string, Accumulator> = {};
+  for (const key of keys) accumulators[key] = makeAccumulator();
+
+  const segmentCount = Math.ceil(Math.max(0, totalSamples - MODEL_SEGMENT_SAMPLES) / MODEL_SEGMENT_STRIDE) + 1;
+  let completed = 0;
+
+  for (let start = 0; start < totalSamples; start += MODEL_SEGMENT_STRIDE) {
+    const segmentLength = Math.min(MODEL_SEGMENT_SAMPLES, totalSamples - start);
+    const inputLeft = new Float32Array(MODEL_SEGMENT_SAMPLES);
+    const inputRight = new Float32Array(MODEL_SEGMENT_SAMPLES);
+    for (let i = 0; i < segmentLength; i++) {
+      const sourcePosition = ((start + i) * buffer.sampleRate) / MODEL_SAMPLE_RATE;
+      inputLeft[i] = interpolate(sourceLeft, sourcePosition);
+      inputRight[i] = interpolate(sourceRight, sourcePosition);
+    }
+
+    const response = mode === 'stems'
+      ? await sendWorkerRequest('segment-stems', {
+          left: inputLeft.buffer,
+          right: inputRight.buffer,
+        }, [inputLeft.buffer, inputRight.buffer])
+      : await sendWorkerRequest('segment', {
+          left: inputLeft.buffer,
+          right: inputRight.buffer,
+          output: mode,
+        }, [inputLeft.buffer, inputRight.buffer]);
+
+    const outputs: Record<string, { left: Float32Array; right: Float32Array }> = {};
+    if (mode === 'stems') {
+      if (response.type !== 'stems') throw new Error('A stem-separation segment returned no audio.');
+      outputs.vocals = { left: new Float32Array(response.vocalsLeft), right: new Float32Array(response.vocalsRight) };
+      outputs.drums = { left: new Float32Array(response.drumsLeft), right: new Float32Array(response.drumsRight) };
+      outputs.bass = { left: new Float32Array(response.bassLeft), right: new Float32Array(response.bassRight) };
+      outputs.other = { left: new Float32Array(response.otherLeft), right: new Float32Array(response.otherRight) };
+    } else {
+      if (response.type !== 'segment') throw new Error('A vocal-separation segment returned no audio.');
+      outputs.output = { left: new Float32Array(response.left), right: new Float32Array(response.right) };
+    }
+
+    const hasPrevious = start > 0;
+    const hasNext = start + segmentLength < totalSamples;
+    const overlapSamples = MODEL_SEGMENT_SAMPLES - MODEL_SEGMENT_STRIDE;
+    const finalizeCount = hasNext ? MODEL_SEGMENT_STRIDE : segmentLength;
+
+    for (const key of keys) {
+      const acc = accumulators[key];
+      const out = outputs[key];
+      for (let i = 0; i < segmentLength; i++) {
+        const fadeIn = hasPrevious ? Math.min(1, i / overlapSamples) : 1;
+        const fadeOut = hasNext ? Math.min(1, (segmentLength - i) / overlapSamples) : 1;
+        const weight = Math.min(fadeIn, fadeOut);
+        acc.left[i] += out.left[i] * weight;
+        acc.right[i] += out.right[i] * weight;
+        acc.weights[i] += weight;
+      }
+      pushAccumulatedChunk(acc, finalizeCount);
+    }
+
+    completed++;
+    const action = mode === 'stems'
+      ? 'Separating stems'
+      : mode === 'vocals' ? 'Extracting vocals' : 'Separating vocals';
+    onProgress(0.2 + 0.78 * (completed / segmentCount), `${action} · segment ${completed}/${segmentCount}`);
+  }
+
+  onProgress(0.99, 'Preparing separated audio…');
+  return accumulatorsToPairs(accumulators);
+}
+
+/** Separates vocals/instrumental with HTDemucs, keeping inference on-device and exporting a WAV. */
+export async function makeSeparatedStemWav(
+  buffer: AudioBuffer,
+  output: VocalStemMode,
+  onProgress: VocalRemovalProgress,
+): Promise<Blob> {
+  await loadSeparationModel(onProgress);
   const sourceLeft = buffer.getChannelData(0);
   const sourceRight = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : sourceLeft;
   const totalSamples = Math.max(1, Math.round(buffer.duration * MODEL_SAMPLE_RATE));
@@ -244,4 +403,18 @@ export async function makeSeparatedStemWav(
 
   onProgress(0.99, output === 'vocals' ? 'Preparing acapella WAV…' : 'Preparing instrumental WAV…');
   return new Blob([makeWavHeader(totalSamples), ...pcmChunks], { type: 'audio/wav' });
+}
+
+/** Separates a track into four HTDemucs stems for local stem-aware mashups. */
+export async function makeTrackStems(
+  buffer: AudioBuffer,
+  onProgress: VocalRemovalProgress,
+): Promise<TrackStems> {
+  const pairs = await separateBuffer(buffer, 'stems', onProgress);
+  return {
+    vocals: pairs.vocals,
+    drums: pairs.drums,
+    bass: pairs.bass,
+    other: pairs.other,
+  };
 }

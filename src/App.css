@@ -796,6 +796,8 @@
 
 /* Mashup studio */
 .mashup-select-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.mashup-ai-attribution { margin: 8px 0 0; font-size: 0.68rem; color: var(--text-dim); }
+.mashup-ai-attribution a { color: #b6e877; text-decoration: underline; text-underline-offset: 2px; }
 .mashup-track-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));

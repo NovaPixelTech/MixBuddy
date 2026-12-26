@@ -13,6 +13,25 @@ export type BeatMap = {
   outroStart: number;
 };
 
+export type StemPair = {
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+};
+
+export type TrackStems = {
+  vocals: StemPair;
+  drums: StemPair;
+  bass: StemPair;
+  other: StemPair;
+};
+
+export type TrackSection = {
+  start: number;
+  end: number;
+  label: string;
+};
+
 export type TrackAnalysis = {
   bpm: number;
   energy: number;
@@ -34,6 +53,10 @@ export type Track = {
   status: 'pending' | 'decoding' | 'analyzing' | 'ready' | 'error';
   error?: string;
   artHue: number;
+  /** Optional local HTDemucs stems prepared by the mashup studio. */
+  stems?: TrackStems;
+  /** Optional local LinkSeg functional sections prepared by the mashup studio. */
+  sections?: TrackSection[];
 };
 
 export type MixStyle = 'club' | 'progressive' | 'peak' | 'smooth';
