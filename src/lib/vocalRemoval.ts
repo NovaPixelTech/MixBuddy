@@ -36,6 +36,14 @@ export function isMobileOrLowMemoryDevice(): boolean {
   return Boolean(mobileUa || uaData?.mobile || (deviceMemory !== undefined && deviceMemory <= 4));
 }
 
+/** All iOS browsers and macOS Safari use WebKit. */
+export function isWebKitBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /iPhone|iPad|iPod/i.test(ua)
+    || (/Safari/i.test(ua) && !/Chrome|Chromium|Edg|Android|Firefox/i.test(ua));
+}
+
 function clearIdleDisposal(): void {
   if (idleDisposeTimer !== null) {
     clearTimeout(idleDisposeTimer);

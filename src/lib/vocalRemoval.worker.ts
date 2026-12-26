@@ -1,4 +1,3 @@
-import * as ort from 'onnxruntime-web';
 import { DemucsProcessor } from 'demucs-web';
 
 type VocalStemMode = 'instrumental' | 'vocals';
@@ -234,6 +233,13 @@ async function loadModelBuffer(
   }
 }
 
+function isWebKitBrowser(): boolean {
+  const ua = navigator.userAgent || '';
+  // Every iOS browser uses WebKit; macOS Safari is also WebKit.
+  return /iPhone|iPad|iPod/i.test(ua)
+    || (/Safari/i.test(ua) && !/Chrome|Chromium|Edg|Android|Firefox/i.test(ua));
+}
+
 worker.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const request = event.data;
   const reply = (message: WorkerReply, transfer: Transferable[] = []) => worker.postMessage(message, transfer);
@@ -244,30 +250,41 @@ worker.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         reply({ id: request.id, type: 'loaded', backend: processorBackend });
         return;
       }
-      // GitHub Pages does not set COOP/COEP headers. Single-threaded WASM
-      // remains portable there; ONNX Runtime can prefer WebGPU when available.
+      // WebKit's WASM JIT has a known runaway memory regression with ORT's
+      // JSEP/asyncify builds, which silently kills iOS tabs. Use the plain
+      // WASM-only build on WebKit and reserve WebGPU for non-WebKit browsers.
+      const webkit = isWebKitBrowser();
+      const ort = webkit ? await import('onnxruntime-web/wasm') : await import('onnxruntime-web');
+      // GitHub Pages does not set COOP/COEP headers, so keep WASM single-threaded.
       ort.env.wasm.numThreads = 1;
       const gpuNavigator = navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } };
       let hasWebGpu = false;
-      try {
-        hasWebGpu = Boolean(await gpuNavigator.gpu?.requestAdapter());
-      } catch {
-        hasWebGpu = false;
+      if (!webkit) {
+        try {
+          hasWebGpu = Boolean(await gpuNavigator.gpu?.requestAdapter());
+        } catch {
+          hasWebGpu = false;
+        }
       }
       const nextProcessor = new DemucsProcessor({
         ort,
         sessionOptions: {
           executionProviders: hasWebGpu ? ['webgpu', 'wasm'] : ['wasm'],
-          graphOptimizationLevel: 'basic',
+          graphOptimizationLevel: webkit || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')
+            ? 'disabled'
+            : 'basic',
           enableCpuMemArena: false,
           enableMemPattern: false,
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
         },
       });
-      const modelBuffer = await loadModelBuffer(request.modelUrl, (loaded, total, message) => {
+      let modelBuffer: ArrayBuffer | undefined = await loadModelBuffer(request.modelUrl, (loaded, total, message) => {
         reply({ id: request.id, type: 'progress', loaded, total, message });
       });
       reply({ id: request.id, type: 'progress', loaded: 0, total: 0, message: 'Initializing AI model…' });
       await nextProcessor.loadModel(modelBuffer);
+      modelBuffer = undefined;
       processor = nextProcessor;
       processorBackend = hasWebGpu ? 'WebGPU preferred, WASM fallback' : 'WASM CPU';
       reply({

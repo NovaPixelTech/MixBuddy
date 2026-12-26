@@ -846,7 +846,8 @@
   font-size: 0.74rem;
   line-height: 1.55;
 }
-.vocal-mobile-advisory {
+.vocal-mobile-advisory,
+.vocal-crash-notice {
   margin: 0 0 12px;
   padding: 10px 12px;
   border: 1px solid rgba(255, 196, 92, 0.28);
@@ -855,6 +856,11 @@
   color: #ffd79a;
   font-size: 0.74rem;
   line-height: 1.55;
+}
+.vocal-crash-notice {
+  border-color: rgba(255, 157, 168, 0.35);
+  background: rgba(255, 157, 168, 0.08);
+  color: #ffc1c8;
 }
 .vocal-progress {
   display: grid;

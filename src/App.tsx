@@ -17,6 +17,7 @@ import { suggestCompatibleKeyGroup } from './lib/key';
 import {
   disposeVocalRemovalWorker,
   isMobileOrLowMemoryDevice,
+  isWebKitBrowser,
   makeSeparatedStemWav,
   type VocalStemMode,
 } from './lib/vocalRemoval';
@@ -56,6 +57,7 @@ type VocalRemovalOutput = {
 };
 
 const MAX_SAVED_VERSIONS = 6;
+const VOCAL_RUN_ACTIVE_KEY = 'mixbuddy-vocal-run-active';
 
 function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -69,6 +71,15 @@ function App() {
   const [vocalOutput, setVocalOutput] = useState<VocalRemovalOutput | null>(null);
   const [vocalProgress, setVocalProgress] = useState(0);
   const [vocalMessage, setVocalMessage] = useState('');
+  const [vocalCrashNotice, setVocalCrashNotice] = useState(() => {
+    try {
+      const crashed = Boolean(sessionStorage.getItem(VOCAL_RUN_ACTIVE_KEY));
+      if (crashed) sessionStorage.removeItem(VOCAL_RUN_ACTIVE_KEY);
+      return crashed;
+    } catch {
+      return false;
+    }
+  });
   const [isRemovingVocals, setIsRemovingVocals] = useState(false);
 
   const [isRendering, setIsRendering] = useState(false);
@@ -109,7 +120,9 @@ function App() {
   const mixUrl = activeVersion?.url ?? null;
   const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
   const isConstrainedDevice = useMemo(() => isMobileOrLowMemoryDevice(), []);
+  const isWebKit = useMemo(() => isWebKitBrowser(), []);
   const showMobileMixAdvisory = isConstrainedDevice
+    && !isWebKit
     && vocalTarget === 'mix'
     && (activeVersion?.duration ?? 0) >= 120;
 
@@ -342,6 +355,7 @@ function App() {
     }
 
     setIsRemovingVocals(true);
+    setVocalCrashNotice(false);
     setVocalProgress(0);
     setVocalMessage(vocalTarget === 'mix' ? 'Loading the finished mix locally…' : 'Preparing the imported track…');
     setVocalOutput(null);
@@ -350,6 +364,13 @@ function App() {
       vocalOutputUrlRef.current = null;
     }
     try {
+      // If iOS/Jetsam kills the tab, finally never runs and this flag explains
+      // the reload on the next page load.
+      try {
+        sessionStorage.setItem(VOCAL_RUN_ACTIVE_KEY, '1');
+      } catch {
+        // Storage may be unavailable.
+      }
       let sourceBuffer = selectedVocalTrack?.buffer;
       if (vocalTarget === 'mix' && mixUrl) {
         const response = await fetch(mixUrl);
@@ -393,6 +414,11 @@ function App() {
       setVocalMessage(message);
       showToast(message);
     } finally {
+      try {
+        sessionStorage.removeItem(VOCAL_RUN_ACTIVE_KEY);
+      } catch {
+        // Storage may be unavailable.
+      }
       setIsRemovingVocals(false);
     }
   };
@@ -1014,6 +1040,16 @@ function App() {
             </button>
           </div>
 
+          {vocalCrashNotice && (
+            <p className="vocal-crash-notice" role="alert">
+              Your browser reloaded during vocal separation. On iPhone/iPad Safari this is an iOS memory limit killing the tab, not a problem with your audio — imported tracks are not saved across a reload, so please re-import them. Vocal removal is much more reliable on a laptop/desktop; if you retry on this device, use a short single track with other tabs closed.
+            </p>
+          )}
+          {isWebKit && !vocalCrashNotice && (
+            <p className="vocal-mobile-advisory" role="note">
+              iPhone/iPad advisory: iOS limits how much memory a browser tab may use, and HTDemucs can exceed that limit while initializing — causing Safari to reload the page and clear imported tracks. For reliable vocal removal, use a laptop/desktop browser. On this device, close other tabs and try a short single track over Wi-Fi.
+            </p>
+          )}
           {showMobileMixAdvisory && (
             <p className="vocal-mobile-advisory" role="note">
               Mobile / low-memory advisory: this {formatTime(activeVersion?.duration ?? 0)} mix can use substantial memory on phones. Use Wi-Fi, close other tabs, and keep this tab in the foreground; for long mixes a higher-memory device or a shorter single track is more reliable.
