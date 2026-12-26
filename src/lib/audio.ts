@@ -345,7 +345,7 @@ function median(values: number[]): number {
   return s[Math.floor(s.length / 2)] ?? 120;
 }
 
-function loudnessGain(
+export function loudnessGain(
   buffer: AudioBuffer | undefined,
   startAt = 0,
   endAt = buffer?.duration ?? 0,
@@ -798,7 +798,7 @@ function crossBeatsFromSec(sec: number, period: number): number {
   return Math.max(1, Math.round(sec / period));
 }
 
-function makeSeamlessLoopBuffer(
+export function makeSeamlessLoopBuffer(
   context: OfflineAudioContext,
   source: AudioBuffer,
   loopStart: number,
@@ -1012,7 +1012,7 @@ export async function renderLayeredMix(
 }
 
 /** 24-step linear approximation of an equal-power (cos/sin) fade. */
-function scheduleEqualPower(param: AudioParam, start: number, duration: number, dir: 'in' | 'out', max: number) {
+export function scheduleEqualPower(param: AudioParam, start: number, duration: number, dir: 'in' | 'out', max: number) {
   if (duration <= 0.01) {
     param.setValueAtTime(dir === 'in' ? max : 0.0001, start);
     return;

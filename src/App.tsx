@@ -15,6 +15,14 @@ import {
 } from './lib/audio';
 import { suggestCompatibleKeyGroup } from './lib/key';
 import {
+  buildMashupPlan,
+  MASHUP_SAMPLE_BEATS,
+  MASHUP_STYLES,
+  renderMashupMp3,
+  type MashupPlan,
+  type MashupSettings,
+} from './lib/mashup';
+import {
   disposeVocalRemovalWorker,
   isMobileOrLowMemoryDevice,
   isWebKitBrowser,
@@ -56,8 +64,73 @@ type VocalRemovalOutput = {
   mode: VocalStemMode;
 };
 
+type MashupOutput = {
+  id: string;
+  number: number;
+  plan: MashupPlan;
+  url: string;
+  duration: number;
+};
+
 const MAX_SAVED_VERSIONS = 6;
 const VOCAL_RUN_ACTIVE_KEY = 'mixbuddy-vocal-run-active';
+
+type LaneLayer = {
+  id: string;
+  trackId: string;
+  startAt: number;
+  endAt: number;
+  band: string;
+};
+
+function LayerTimeline({ tracks, layers, totalDuration, playhead }: {
+  tracks: Track[];
+  layers: LaneLayer[];
+  totalDuration: number;
+  playhead: number;
+}) {
+  return (
+    <>
+      <div className="timeline-lanes-wrap">
+        {tracks.filter((t) => layers.some((l) => l.trackId === t.id)).map((t) => (
+          <div className="timeline-lane" key={t.id}>
+            <div className="lane-label" title={t.name}>
+              <span className="legend-dot" style={{ background: makeIdColor(t.id) }} />
+              <span className="lane-name">{t.name}</span>
+            </div>
+            <div className="lane-track">
+              {layers.filter((l) => l.trackId === t.id).map((l) => {
+                const width = totalDuration > 0 ? ((l.endAt - l.startAt) / totalDuration) * 100 : 0;
+                return (
+                  <div
+                    key={l.id}
+                    className={`lane-seg lane-${l.band}`}
+                    style={{
+                      left: `${totalDuration > 0 ? (l.startAt / totalDuration) * 100 : 0}%`,
+                      width: `${Math.max(0.35, width)}%`,
+                      background: `linear-gradient(135deg, ${makeIdColor(t.id)}, ${makeIdColor(t.id)}99)`,
+                    }}
+                    title={`${t.name} · ${l.band} EQ · ${formatTime(l.startAt)}–${formatTime(l.endAt)}`}
+                  >
+                    {width > 6 && <span className="lane-band">{l.band}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        {totalDuration > 0 && (
+          <div className="timeline-playhead timeline-playhead-full" style={{ left: `calc(160px + (100% - 160px) * ${Math.min(1, playhead / totalDuration)})` }} />
+        )}
+      </div>
+      <div className="timeline-scale timeline-scale-indented">
+        <span>0:00</span>
+        <span>{formatTime(totalDuration / 2)}</span>
+        <span>{formatTime(totalDuration)}</span>
+      </div>
+    </>
+  );
+}
 
 function App() {
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -82,6 +155,16 @@ function App() {
   });
   const [isRemovingVocals, setIsRemovingVocals] = useState(false);
 
+  const [mashupSelection, setMashupSelection] = useState<string[] | null>(null);
+  const [mashupSettings, setMashupSettings] = useState<MashupSettings>({ sampleBeats: 32, style: 'energy' });
+  const [mashupOutputs, setMashupOutputs] = useState<MashupOutput[]>([]);
+  const [activeMashupId, setActiveMashupId] = useState<string | null>(null);
+  const [isMashupRendering, setIsMashupRendering] = useState(false);
+  const [mashupProgress, setMashupProgress] = useState(0);
+  const [mashupIsPlaying, setMashupIsPlaying] = useState(false);
+  const [mashupPlayhead, setMashupPlayhead] = useState(0);
+  const [mashupDuration, setMashupDuration] = useState(0);
+
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
   const [dragOver, setDragOver] = useState(false);
@@ -92,10 +175,14 @@ function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const mashupAudioRef = useRef<HTMLAudioElement>(null);
   const vocalOutputUrlRef = useRef<string | null>(null);
   const versionUrlsRef = useRef(new Set<string>());
   const versionCounterRef = useRef(0);
   const generationTokenRef = useRef(0);
+  const mashupUrlsRef = useRef(new Set<string>());
+  const mashupCounterRef = useRef(0);
+  const mashupGenerationTokenRef = useRef(0);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
   const suggestedTrackIds = useMemo(
@@ -118,6 +205,12 @@ function App() {
   const activeVersion = versions.find((version) => version.id === activeVersionId) ?? null;
   const plan = activeVersion?.plan ?? null;
   const mixUrl = activeVersion?.url ?? null;
+  const mashupSelectedIds = useMemo(() => readyTracks
+    .filter((track) => !mashupSelection || mashupSelection.includes(track.id))
+    .map((track) => track.id), [readyTracks, mashupSelection]);
+  const activeMashup = mashupOutputs.find((output) => output.id === activeMashupId) ?? null;
+  const mashupUrl = activeMashup?.url ?? null;
+  const mashupPlan = activeMashup?.plan ?? null;
   const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
   const isConstrainedDevice = useMemo(() => isMobileOrLowMemoryDevice(), []);
   const isWebKit = useMemo(() => isWebKitBrowser(), []);
@@ -144,20 +237,39 @@ function App() {
     disposeVocalRemovalWorker();
   }, []);
 
+  useEffect(() => {
+    const urls = mashupUrlsRef.current;
+    return () => {
+      for (const url of urls) URL.revokeObjectURL(url);
+    };
+  }, []);
+
   const clearGeneratedVersions = useCallback(() => {
     generationTokenRef.current++;
+    mashupGenerationTokenRef.current++;
     versionCounterRef.current = 0;
+    mashupCounterRef.current = 0;
     audioRef.current?.pause();
+    mashupAudioRef.current?.pause();
     for (const version of versions) {
       URL.revokeObjectURL(version.url);
       versionUrlsRef.current.delete(version.url);
+    }
+    for (const output of mashupOutputs) {
+      URL.revokeObjectURL(output.url);
+      mashupUrlsRef.current.delete(output.url);
     }
     setVersions([]);
     setActiveVersionId(null);
     setIsPlaying(false);
     setPlayhead(0);
     setDuration(0);
-  }, [versions]);
+    setMashupOutputs([]);
+    setActiveMashupId(null);
+    setMashupIsPlaying(false);
+    setMashupPlayhead(0);
+    setMashupDuration(0);
+  }, [versions, mashupOutputs]);
 
   const updateTrack = useCallback((id: string, patch: Partial<Track>) => {
     setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
@@ -247,6 +359,8 @@ function App() {
     setRenderProgress(0);
     setIsPlaying(false);
     audioRef.current?.pause();
+    mashupAudioRef.current?.pause();
+    setMashupIsPlaying(false);
     const generationToken = ++generationTokenRef.current;
     try {
       // Use the current tracks list order but only ready ones
@@ -303,6 +417,8 @@ function App() {
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
+      mashupAudioRef.current?.pause();
+      setMashupIsPlaying(false);
       try {
         await audio.play();
         setIsPlaying(true);
@@ -335,6 +451,118 @@ function App() {
     const a = document.createElement('a');
     a.href = mixUrl;
     a.download = `mixbuddy-mix-v${activeVersion.number}-${new Date().toISOString().slice(0, 10)}.mp3`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const toggleMashupTrack = (id: string) => {
+    setMashupSelection((prev) => {
+      const current = prev ?? readyTracks.map((track) => track.id);
+      return current.includes(id) ? current.filter((item) => item !== id) : [...current, id];
+    });
+  };
+
+  const selectAllMashupTracks = () => setMashupSelection(null);
+  const clearMashupSelection = () => setMashupSelection([]);
+
+  const handleGenerateMashup = async () => {
+    if (mashupSelectedIds.length < 2) {
+      showToast('Select at least 2 ready tracks to build a mashup.');
+      return;
+    }
+    const chosen = readyTracks.filter((track) => mashupSelectedIds.includes(track.id));
+    setIsMashupRendering(true);
+    setMashupProgress(0);
+    audioRef.current?.pause();
+    setIsPlaying(false);
+    mashupAudioRef.current?.pause();
+    setMashupIsPlaying(false);
+    const token = ++mashupGenerationTokenRef.current;
+    try {
+      const variation = mashupCounterRef.current;
+      const nextPlan = buildMashupPlan(chosen, mashupSelectedIds, mashupSettings, variation);
+      await new Promise((r) => setTimeout(r, 40));
+      const buffer = await renderMashupMp3(chosen, nextPlan, (p) => setMashupProgress(p));
+      if (token !== mashupGenerationTokenRef.current) return;
+      const url = URL.createObjectURL(buffer);
+      mashupUrlsRef.current.add(url);
+      const nextNumber = variation + 1;
+      const output: MashupOutput = {
+        id: `mashup-${nextNumber}`,
+        number: nextNumber,
+        plan: nextPlan,
+        url,
+        duration: nextPlan.totalDuration,
+      };
+      mashupCounterRef.current = nextNumber;
+      const nextOutputs = [...mashupOutputs, output];
+      if (nextOutputs.length > MAX_SAVED_VERSIONS) {
+        const [oldest] = nextOutputs;
+        URL.revokeObjectURL(oldest.url);
+        mashupUrlsRef.current.delete(oldest.url);
+        nextOutputs.shift();
+      }
+      setMashupOutputs(nextOutputs);
+      setActiveMashupId(output.id);
+      setMashupDuration(nextPlan.totalDuration);
+      setMashupPlayhead(0);
+      showToast(`Mashup version ${nextNumber} is ready. Generate another for a different blend.`);
+    } catch (err) {
+      console.error(err);
+      showToast('Something went wrong while rendering the mashup.');
+    } finally {
+      setIsMashupRendering(false);
+      setMashupProgress(1);
+    }
+  };
+
+  const selectMashupOutput = (output: MashupOutput) => {
+    mashupAudioRef.current?.pause();
+    setActiveMashupId(output.id);
+    setMashupDuration(output.duration);
+    setMashupPlayhead(0);
+    setMashupIsPlaying(false);
+  };
+
+  const toggleMashupPlay = async () => {
+    const audio = mashupAudioRef.current;
+    if (!audio) return;
+    if (audio.paused) {
+      audioRef.current?.pause();
+      setIsPlaying(false);
+      try {
+        await audio.play();
+        setMashupIsPlaying(true);
+      } catch {
+        /* ignore */
+      }
+    } else {
+      audio.pause();
+      setMashupIsPlaying(false);
+    }
+  };
+
+  const onMashupTimeUpdate = () => {
+    const audio = mashupAudioRef.current;
+    if (!audio) return;
+    setMashupPlayhead(audio.currentTime);
+    setMashupDuration(audio.duration || mashupDuration);
+  };
+
+  const onMashupSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const audio = mashupAudioRef.current;
+    if (!audio) return;
+    const t = Number(e.target.value);
+    audio.currentTime = t;
+    setMashupPlayhead(t);
+  };
+
+  const downloadMashup = () => {
+    if (!mashupUrl || !activeMashup) return;
+    const a = document.createElement('a');
+    a.href = mashupUrl;
+    a.download = `mixbuddy-mashup-v${activeMashup.number}-${new Date().toISOString().slice(0, 10)}.mp3`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -483,7 +711,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phase-locked phrase transitions, smooth EQ bass swaps and clean mastering &mdash; a pro DJ mix, automatically.
+            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phase-locked phrase transitions, smooth EQ bass swaps and clean mastering &mdash; or builds a mood- and climax-matched mashup from your selected tracks. All local, all in your browser.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -849,43 +1077,12 @@ function App() {
                   <span>Deck lanes · overlap only during selected EQ transitions</span>
                   <span className="timeline-eq-key"><b>Equal-power</b> crossfade · <b>EQ bass swap</b> · <b>bar-locked</b></span>
                 </div>
-                <div className="timeline-lanes-wrap">
-                  {tracks.filter((t) => plan.layers.some((l) => l.trackId === t.id)).map((t) => (
-                    <div className="timeline-lane" key={t.id}>
-                      <div className="lane-label" title={t.name}>
-                        <span className="legend-dot" style={{ background: makeIdColor(t.id) }} />
-                        <span className="lane-name">{t.name}</span>
-                      </div>
-                      <div className="lane-track">
-                        {plan.layers.filter((l) => l.trackId === t.id).map((l) => {
-                          const width = ((l.endAt - l.startAt) / plan.totalDuration) * 100;
-                          return (
-                            <div
-                              key={l.id}
-                              className={`lane-seg lane-${l.band}`}
-                              style={{
-                                left: `${(l.startAt / plan.totalDuration) * 100}%`,
-                                width: `${Math.max(0.35, width)}%`,
-                                background: `linear-gradient(135deg, ${makeIdColor(t.id)}, ${makeIdColor(t.id)}99)`,
-                              }}
-                              title={`${t.name} · ${l.band} EQ · ${formatTime(l.startAt)}–${formatTime(l.endAt)}`}
-                            >
-                              {width > 6 && <span className="lane-band">{l.band}</span>}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                  {plan.totalDuration > 0 && (
-                    <div className="timeline-playhead timeline-playhead-full" style={{ left: `calc(160px + (100% - 160px) * ${Math.min(1, playhead / plan.totalDuration)})` }} />
-                  )}
-                </div>
-                <div className="timeline-scale timeline-scale-indented">
-                  <span>0:00</span>
-                  <span>{formatTime(plan.totalDuration / 2)}</span>
-                  <span>{formatTime(plan.totalDuration)}</span>
-                </div>
+                <LayerTimeline
+                  tracks={tracks}
+                  layers={plan.layers}
+                  totalDuration={plan.totalDuration}
+                  playhead={playhead}
+                />
               </div>
 
               <div className="mix-legend">
@@ -1094,6 +1291,222 @@ function App() {
             </div>
           )}
           <p className="vocal-caveat">The original track or mix is unchanged. Long mixes can use substantial device memory; AI separation can leave faint vocal artifacts or affect instruments that overlap the vocal range.</p>
+        </section>
+
+        <section className="panel panel-mashup">
+          <div className="panel-head">
+            <div>
+              <p className="panel-step">05 / Mashup studio</p>
+              <h2 className="panel-title">Build a mashup</h2>
+              <p className="panel-sub">Pick the tracks and phrase length. MixBuddy evaluates each song's mood, Camelot key and climax to lock beat-aligned samples into one frequency-carved mashup.</p>
+            </div>
+            {readyTracks.length > 0 && (
+              <div className="mashup-select-actions">
+                <button type="button" className="btn-ghost" onClick={selectAllMashupTracks}>Select all</button>
+                <button type="button" className="btn-ghost" onClick={clearMashupSelection}>Clear</button>
+              </div>
+            )}
+          </div>
+
+          {readyTracks.length === 0 ? (
+            <div className="empty-hint">
+              <div className="empty-notes" aria-hidden="true"><span>♪</span><span>♫</span><span>♩</span></div>
+              <p>Import at least two tracks above to start building a mashup.</p>
+            </div>
+          ) : (
+            <>
+              <div className="field">
+                <div className="field-row">
+                  <span className="field-label">Tracks in this mashup</span>
+                  <span className="field-value">{mashupSelectedIds.length}/{readyTracks.length}</span>
+                </div>
+                <div className="mashup-track-grid">
+                  {readyTracks.map((track) => {
+                    const active = mashupSelectedIds.includes(track.id);
+                    const a = track.analysis;
+                    return (
+                      <button
+                        key={track.id}
+                        type="button"
+                        className={`mashup-track-chip ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => toggleMashupTrack(track.id)}
+                      >
+                        <span className="mashup-chip-dot" style={{ background: makeIdColor(track.id) }} />
+                        <span className="mashup-chip-text">
+                          <strong>{track.name}</strong>
+                          <small>{a ? `${Math.round(a.bpm)} BPM · ${a.mood} · ${a.key.camelot}` : 'Analyzing…'}</small>
+                        </span>
+                        <span className="mashup-chip-check" aria-hidden="true">{active ? '✓' : ''}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="mashup-controls">
+                <label className="field">
+                  <span className="field-label">Sample phrase length</span>
+                  <div className="mini-pills">
+                    {MASHUP_SAMPLE_BEATS.map((beats) => (
+                      <button
+                        key={beats}
+                        type="button"
+                        className={`mini-pill ${mashupSettings.sampleBeats === beats ? 'active' : ''}`}
+                        onClick={() => setMashupSettings((p) => ({ ...p, sampleBeats: beats }))}
+                      >
+                        {beats} beats
+                      </button>
+                    ))}
+                  </div>
+                  <p className="duration-help">Climax phrases are cut on the bar grid and locked to one shared tempo — original keys, no time-stretch.</p>
+                </label>
+                <label className="field">
+                  <span className="field-label">Mashup approach</span>
+                  <div className="style-pills mashup-style-pills">
+                    {MASHUP_STYLES.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        className={`style-pill ${mashupSettings.style === s.id ? 'active' : ''}`}
+                        onClick={() => setMashupSettings((p) => ({ ...p, style: s.id }))}
+                      >
+                        <span className="style-pill-name">{s.name}</span>
+                        <span className="style-pill-desc">{s.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </label>
+              </div>
+
+              <div className="generate-box">
+                <button
+                  type="button"
+                  className={`btn-generate ${isMashupRendering ? 'is-working' : ''}`}
+                  onClick={() => void handleGenerateMashup()}
+                  disabled={isMashupRendering || analyzing || mashupSelectedIds.length < 2}
+                >
+                  <span className="btn-generate-glow" />
+                  <span className="btn-generate-inner">
+                    {isMashupRendering ? (
+                      <>
+                        <span className="spinner" />
+                        Building mashup… {Math.round(mashupProgress * 100)}%
+                      </>
+                    ) : analyzing ? (
+                      <>
+                        <span className="spinner" />
+                        Analyzing tracks…
+                      </>
+                    ) : (
+                      <>
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 15V9m4 9V6m4 12V3m4 15V9m4 6V6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                        {mashupOutputs.length ? 'Generate another mashup' : 'Generate Mashup'}
+                      </>
+                    )}
+                  </span>
+                </button>
+                <p className="generate-note">
+                  {mashupSelectedIds.length < 2
+                    ? 'Select at least 2 ready tracks to build a mashup.'
+                    : `${mashupSelectedIds.length} track${mashupSelectedIds.length === 1 ? '' : 's'} selected · rotating 4-layer cast, one bass owner, EQ frequency carving and harmonic role swaps.`}
+                </p>
+              </div>
+            </>
+          )}
+
+          {mashupPlan && mashupUrl && (
+            <div className="result-body mashup-result">
+              <div className="mashup-result-head">
+                <div>
+                  <h3 className="panel-title">Mashup · Version {activeMashup?.number}</h3>
+                  <p className="panel-sub">{mashupPlan.blockCount} × {mashupPlan.sampleBeats}-beat phrase blocks · {mashupPlan.targetBpm} BPM · {formatTime(mashupPlan.totalDuration)} · max {mashupPlan.maxSimultaneous} simultaneous layers</p>
+                </div>
+                <button className="btn-secondary" type="button" onClick={downloadMashup}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                  Download MP3
+                </button>
+              </div>
+              {mashupOutputs.length > 0 && (
+                <div className="version-picker" aria-label="Saved mashup versions">
+                  <span className="version-picker-label">Versions</span>
+                  {mashupOutputs.map((output) => (
+                    <button
+                      key={output.id}
+                      type="button"
+                      className={`version-pill ${activeMashupId === output.id ? 'active' : ''}`}
+                      onClick={() => selectMashupOutput(output)}
+                      aria-pressed={activeMashupId === output.id}
+                    >
+                      Version {output.number} <span>{formatTime(output.duration)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {mashupPlan.excludedTrackIds.length > 0 && (
+                <p className="sync-note" role="status">
+                  {mashupPlan.excludedTrackIds.length} selected track(s) left out to stay within the 12-track browser budget.
+                </p>
+              )}
+              <SetMap
+                plan={mashupPlan}
+                playhead={mashupPlayhead}
+                eyebrow="Mashup map · EQ-carved phrase blocks"
+                title="Your mashup, mapped out"
+                deckLabel="layers"
+              />
+              <div className="mashup-notes">
+                {mashupPlan.harmonyNotes.map((note, i) => <p key={i}>{note}</p>)}
+              </div>
+              <div className="timeline">
+                <div className="timeline-caption">
+                  <span>Layer lanes · one bass owner per block</span>
+                  <span className="timeline-eq-key"><b>Equal-power</b> downbeat crossfades · <b>EQ carving</b> · <b>bar-locked</b></span>
+                </div>
+                <LayerTimeline
+                  tracks={readyTracks}
+                  layers={mashupPlan.layers}
+                  totalDuration={mashupPlan.totalDuration}
+                  playhead={mashupPlayhead}
+                />
+              </div>
+              <div className="player">
+                <button type="button" className="play-btn" onClick={() => void toggleMashupPlay()} aria-label={mashupIsPlaying ? 'Pause' : 'Play'}>
+                  {mashupIsPlaying ? (
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="3.2" height="14" rx="1"/><rect x="14.8" y="5" width="3.2" height="14" rx="1"/></svg>
+                  ) : (
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5L7 5.5Z"/></svg>
+                  )}
+                </button>
+                <div className="player-body">
+                  <div className="player-top">
+                    <span className="player-title">MixBuddy · Mashup Version {activeMashup?.number}</span>
+                    <span className="player-time">{formatTime(mashupPlayhead)} <span className="player-time-dim">/ {formatTime(mashupDuration || mashupPlan.totalDuration)}</span></span>
+                  </div>
+                  <input
+                    type="range"
+                    className="range range-seek"
+                    min={0}
+                    max={mashupDuration || mashupPlan.totalDuration || 0}
+                    step={0.1}
+                    value={Math.min(mashupPlayhead, mashupDuration || mashupPlan.totalDuration || 0)}
+                    onChange={onMashupSeek}
+                  />
+                </div>
+                <audio
+                  key={activeMashup?.id}
+                  ref={mashupAudioRef}
+                  src={mashupUrl}
+                  onTimeUpdate={onMashupTimeUpdate}
+                  onLoadedMetadata={onMashupTimeUpdate}
+                  onEnded={() => setMashupIsPlaying(false)}
+                  onPause={() => setMashupIsPlaying(false)}
+                  onPlay={() => setMashupIsPlaying(true)}
+                />
+              </div>
+              <p className="vocal-caveat">Mashups are built entirely in your browser from your imported audio. Original keys are preserved via subtle pitch-fader sync (±8%) with no time-stretch; EQ carving and equal-power fades avoid clashing basslines.</p>
+            </div>
+          )}
         </section>
       </main>
 
