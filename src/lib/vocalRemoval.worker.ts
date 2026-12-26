@@ -14,6 +14,9 @@ type WorkerReply =
   | { id: number; type: 'error'; message: string };
 
 const MODEL_CACHE_NAME = 'mixbuddy-demucs-model-v1';
+const MODEL_FILE_NAME = 'htdemucs_embedded.onnx';
+const MODEL_EXPECTED_BYTES = 180534758; // pinned Hugging Face revision
+const OPFS_READ_CHUNK_BYTES = 8 * 1024 * 1024;
 
 const worker = self as unknown as {
   onmessage: ((event: MessageEvent<WorkerRequest>) => void) | null;
@@ -22,17 +25,144 @@ const worker = self as unknown as {
 let processor: DemucsProcessor | null = null;
 let processorBackend = 'WASM CPU';
 
+type OpfsSyncAccessHandle = {
+  write(data: Uint8Array, options?: { at?: number }): number;
+  flush(): void;
+  truncate(size: number): void;
+  close(): void;
+};
+
+type OpfsWriter = {
+  write(chunk: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+};
+
+type OpfsStorage = {
+  readCached(): Promise<ArrayBuffer | null>;
+  createWriter(): Promise<OpfsWriter | null>;
+};
+
+async function getOpfsStorage(): Promise<OpfsStorage | null> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle(MODEL_FILE_NAME, { create: true });
+    return {
+      async readCached() {
+        const file = await handle.getFile();
+        if (file.size !== MODEL_EXPECTED_BYTES) return null;
+        const buffer = new ArrayBuffer(file.size);
+        const target = new Uint8Array(buffer);
+        for (let offset = 0; offset < file.size; offset += OPFS_READ_CHUNK_BYTES) {
+          const slice = await file.slice(offset, Math.min(offset + OPFS_READ_CHUNK_BYTES, file.size)).arrayBuffer();
+          target.set(new Uint8Array(slice), offset);
+        }
+        return buffer;
+      },
+      async createWriter() {
+        // Safari 26+ and Chromium support createWritable(); older Safari
+        // versions in a dedicated worker support createSyncAccessHandle().
+        if (typeof handle.createWritable === 'function') {
+          try {
+            const writable = await handle.createWritable();
+            return {
+              write: async (chunk: Uint8Array) => {
+                await writable.write(new Uint8Array(chunk));
+              },
+              close: () => writable.close(),
+              abort: () => writable.abort(),
+            };
+          } catch {
+            // Fall through to the synchronous access handle.
+          }
+        }
+        try {
+          const syncCapable = handle as FileSystemFileHandle & {
+            createSyncAccessHandle?: () => Promise<OpfsSyncAccessHandle>;
+          };
+          if (!syncCapable.createSyncAccessHandle) return null;
+          const sync = await syncCapable.createSyncAccessHandle();
+          let offset = 0;
+          let closed = false;
+          return {
+            write: async (chunk: Uint8Array) => {
+              const bytes = new Uint8Array(chunk);
+              let written = 0;
+              while (written < bytes.length) {
+                const count = sync.write(bytes.subarray(written), { at: offset });
+                if (count <= 0) throw new Error('OPFS model write stalled.');
+                written += count;
+                offset += count;
+              }
+            },
+            close: async () => {
+              if (closed) return;
+              sync.flush();
+              sync.close();
+              closed = true;
+            },
+            abort: async () => {
+              if (closed) return;
+              sync.truncate(0);
+              sync.close();
+              closed = true;
+            },
+          };
+        } catch {
+          return null;
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function loadModelBuffer(
   modelUrl: string,
   onProgress: (loaded: number, total: number, message?: string) => void,
 ): Promise<ArrayBuffer> {
+  const opfs = await getOpfsStorage();
+  if (opfs) {
+    try {
+      const cached = await opfs.readCached();
+      if (cached) {
+        onProgress(0, 0, 'Loading cached AI model…');
+        return cached;
+      }
+    } catch {
+      // Partial or unreadable cache; download again.
+    }
+  }
+
+  // Reuse a model cached by an earlier version of MixBuddy, migrates it to
+  // OPFS in chunks, and avoids keeping two copies in browser storage.
   if (typeof caches !== 'undefined') {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
       const cached = await cache.match(modelUrl);
       if (cached) {
-        onProgress(0, 0, 'Using cached AI model…');
-        return await cached.arrayBuffer();
+        onProgress(0, 0, 'Loading cached AI model…');
+        const buffer = await cached.arrayBuffer();
+        if (buffer.byteLength === MODEL_EXPECTED_BYTES) {
+          const writer = opfs ? await opfs.createWriter() : null;
+          let migrated = false;
+          if (writer) {
+            try {
+              for (let offset = 0; offset < buffer.byteLength; offset += OPFS_READ_CHUNK_BYTES) {
+                const length = Math.min(OPFS_READ_CHUNK_BYTES, buffer.byteLength - offset);
+                await writer.write(new Uint8Array(buffer, offset, length));
+              }
+              await writer.close();
+              migrated = true;
+            } catch {
+              await writer.abort().catch(() => undefined);
+            }
+          }
+          if (migrated) await cache.delete(modelUrl).catch(() => undefined);
+          return buffer;
+        }
       }
     } catch {
       // Cache lookup can fail in restricted environments; fall back to network.
@@ -41,56 +171,67 @@ async function loadModelBuffer(
 
   const response = await fetch(modelUrl);
   if (!response.ok) throw new Error(`Could not download the AI model (${response.status}).`);
-
   const total = Number(response.headers.get('Content-Length') || 0);
-  if (!response.body) {
-    const buffer = await response.arrayBuffer();
-    onProgress(total || buffer.byteLength, total || buffer.byteLength);
-    try {
-      if (typeof caches !== 'undefined') {
-        const cache = await caches.open(MODEL_CACHE_NAME);
-        await cache.put(modelUrl, new Response(buffer.slice(0), {
-          headers: { 'Content-Type': 'application/octet-stream' },
-        }));
-      }
-    } catch {
-      // Caching is best-effort.
-    }
-    return buffer;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.length;
-      onProgress(loaded, total);
-    }
-  }
-
-  const combined = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.length;
-  }
+  const writer = opfs ? await opfs.createWriter() : null;
 
   try {
-    if (typeof caches !== 'undefined') {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      await cache.put(modelUrl, new Response(combined.slice(0), {
-        headers: { 'Content-Type': 'application/octet-stream' },
-      }));
+    if (!response.body) {
+      const buffer = await response.arrayBuffer();
+      onProgress(buffer.byteLength, buffer.byteLength);
+      if (writer) await writer.write(new Uint8Array(buffer));
+      return buffer;
     }
-  } catch {
-    // Caching is best-effort; separation can still continue.
-  }
 
-  return combined.buffer;
+    const reader = response.body.getReader();
+    let combined: Uint8Array | null = total === MODEL_EXPECTED_BYTES ? new Uint8Array(total) : null;
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        if (writer) await writer.write(value);
+        if (combined && loaded + value.length <= combined.length) combined.set(value, loaded);
+        else {
+          if (combined) {
+            chunks.push(combined.subarray(0, loaded));
+            combined = null;
+          }
+          chunks.push(value);
+        }
+        loaded += value.length;
+        onProgress(loaded, total);
+      }
+    }
+
+    if (!combined) {
+      combined = new Uint8Array(loaded);
+      let offset = 0;
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.length;
+      }
+    }
+    if (writer) await writer.close();
+
+    // Cache Storage fallback for browsers without OPFS write support.
+    if (!writer && typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(MODEL_CACHE_NAME);
+        await cache.put(modelUrl, new Response(combined.slice(0), {
+          headers: { 'Content-Type': 'application/octet-stream' },
+        }));
+      } catch {
+        // Caching is best-effort; separation can still continue.
+      }
+    }
+
+    return combined.buffer as ArrayBuffer;
+  } catch (error) {
+    if (writer) await writer.abort().catch(() => undefined);
+    throw error;
+  }
 }
 
 worker.onmessage = async (event: MessageEvent<WorkerRequest>) => {

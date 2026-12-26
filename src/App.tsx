@@ -14,7 +14,12 @@ import {
   uid,
 } from './lib/audio';
 import { suggestCompatibleKeyGroup } from './lib/key';
-import { disposeVocalRemovalWorker, makeSeparatedStemWav, type VocalStemMode } from './lib/vocalRemoval';
+import {
+  disposeVocalRemovalWorker,
+  isMobileOrLowMemoryDevice,
+  makeSeparatedStemWav,
+  type VocalStemMode,
+} from './lib/vocalRemoval';
 
 const ACCEPT = '.mp3,.wav,.ogg,.m4a,.aac,.flac,.aiff,.wma,audio/*';
 
@@ -103,6 +108,10 @@ function App() {
   const plan = activeVersion?.plan ?? null;
   const mixUrl = activeVersion?.url ?? null;
   const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
+  const isConstrainedDevice = useMemo(() => isMobileOrLowMemoryDevice(), []);
+  const showMobileMixAdvisory = isConstrainedDevice
+    && vocalTarget === 'mix'
+    && (activeVersion?.duration ?? 0) >= 120;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -1005,8 +1014,14 @@ function App() {
             </button>
           </div>
 
+          {showMobileMixAdvisory && (
+            <p className="vocal-mobile-advisory" role="note">
+              Mobile / low-memory advisory: this {formatTime(activeVersion?.duration ?? 0)} mix can use substantial memory on phones. Use Wi-Fi, close other tabs, and keep this tab in the foreground; for long mixes a higher-memory device or a shorter single track is more reliable.
+            </p>
+          )}
+
           <p className="vocal-privacy-note">
-            HTDemucs runs locally in a background worker; your audio is never uploaded. First use downloads the ~172 MB model and browser runtime; after that the model is reused from browser cache and memory during this page session. WebGPU is preferred when available; CPU processing can take longer.
+            HTDemucs runs locally in a background worker; your audio is never uploaded. First use downloads the ~172 MB model and browser runtime; after that the model is cached on this device and reused between runs. WebGPU is preferred when available; CPU processing can take longer, and on phones the idle worker is released to free memory.
           </p>
 
           {isRemovingVocals && (

@@ -846,6 +846,16 @@
   font-size: 0.74rem;
   line-height: 1.55;
 }
+.vocal-mobile-advisory {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 196, 92, 0.28);
+  border-radius: 10px;
+  background: rgba(255, 196, 92, 0.07);
+  color: #ffd79a;
+  font-size: 0.74rem;
+  line-height: 1.55;
+}
 .vocal-progress {
   display: grid;
   gap: 9px;

@@ -20,11 +20,40 @@ type PendingRequest = {
   onProgress?: (reply: Extract<WorkerReply, { type: 'progress' }>) => void;
 };
 
+const IDLE_WORKER_DISPOSE_MS = 15_000;
+
 let separationWorker: Worker | null = null;
+let idleDisposeTimer: ReturnType<typeof setTimeout> | null = null;
 let nextRequestId = 0;
 const pendingRequests = new Map<number, PendingRequest>();
 
+/** Detects phones/tablets and low-memory devices where a lingering WASM heap is risky. */
+export function isMobileOrLowMemoryDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const mobileUa = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  const uaData = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData;
+  const deviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return Boolean(mobileUa || uaData?.mobile || (deviceMemory !== undefined && deviceMemory <= 4));
+}
+
+function clearIdleDisposal(): void {
+  if (idleDisposeTimer !== null) {
+    clearTimeout(idleDisposeTimer);
+    idleDisposeTimer = null;
+  }
+}
+
+function scheduleIdleWorkerDisposal(): void {
+  clearIdleDisposal();
+  if (!isMobileOrLowMemoryDevice() || !separationWorker || pendingRequests.size > 0) return;
+  idleDisposeTimer = setTimeout(() => {
+    idleDisposeTimer = null;
+    if (pendingRequests.size === 0) disposeVocalRemovalWorker();
+  }, IDLE_WORKER_DISPOSE_MS);
+}
+
 function getSeparationWorker(): Worker {
+  clearIdleDisposal();
   if (separationWorker) return separationWorker;
 
   const worker = new Worker(new URL('./vocalRemoval.worker.ts', import.meta.url), { type: 'module' });
@@ -39,8 +68,10 @@ function getSeparationWorker(): Worker {
     pendingRequests.delete(reply.id);
     if (reply.type === 'error') request.reject(new Error(reply.message));
     else request.resolve(reply);
+    scheduleIdleWorkerDisposal();
   };
   worker.onerror = (event) => {
+    clearIdleDisposal();
     const error = new Error(event.message || 'The vocal-separation worker stopped.');
     for (const request of pendingRequests.values()) request.reject(error);
     pendingRequests.clear();
@@ -66,6 +97,7 @@ function sendWorkerRequest(
 }
 
 export function disposeVocalRemovalWorker(): void {
+  clearIdleDisposal();
   separationWorker?.terminate();
   separationWorker = null;
   const error = new Error('Vocal separation was interrupted.');
