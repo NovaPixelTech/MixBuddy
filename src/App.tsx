@@ -588,6 +588,26 @@ function App() {
     )));
   };
 
+  const handleMoveBlockToDeck = (fromDeckId: string, instanceId: string, toDeckId: string) => {
+    if (fromDeckId === toDeckId) return;
+    stopBlockPlayback();
+    setBlockExportUrl(null);
+    setDecks((previous) => {
+      const source = previous.find((deck) => deck.id === fromDeckId);
+      const entry = source?.blocks.find((item) => item.instanceId === instanceId);
+      if (!entry) return previous;
+      return previous.map((deck) => {
+        if (deck.id === fromDeckId) {
+          return { ...deck, blocks: deck.blocks.filter((item) => item.instanceId !== instanceId) };
+        }
+        if (deck.id === toDeckId) {
+          return { ...deck, blocks: [...deck.blocks, entry] };
+        }
+        return deck;
+      });
+    });
+  };
+
   const handleUpdateDeckBlock = (
     deckId: string,
     instanceId: string,
@@ -1593,9 +1613,28 @@ function App() {
                       <div>
                         <p className="panel-step">01 / Section blocks</p>
                         <h3 className="block-section-title">Whole regions from your tracks</h3>
-                        <p className="block-section-help">Press ▶ to audition an intact region, then add it to the active deck ({activeDeck?.name ?? 'Deck A'}).</p>
+                        <p className="block-section-help">Press ▶ to audition an intact region, pick any deck for that block, then add it to your mashup.</p>
                       </div>
                       <span className="block-count">{sectionBlocks.length} blocks</span>
+                    </div>
+                    <div className="block-target-row">
+                      <span className="field-label">Add blocks to</span>
+                      <div className="deck-target-pills">
+                        {validDecks.map((deck) => (
+                          <button
+                            key={deck.id}
+                            type="button"
+                            className={`deck-target-pill ${activeDeck?.id === deck.id ? 'active' : ''}`}
+                            onClick={() => setActiveDeckId(deck.id)}
+                          >
+                            {deck.name}
+                            <small>{deck.blocks.length} block{deck.blocks.length === 1 ? '' : 's'}</small>
+                          </button>
+                        ))}
+                      </div>
+                      <button type="button" className="btn-ghost" onClick={handleAddDeck} disabled={decks.length >= MAX_DECKS}>
+                        + Add deck
+                      </button>
                     </div>
                     <div className="block-filter-row">
                       <button
@@ -1632,7 +1671,16 @@ function App() {
                               {formatTime(block.start)}–{formatTime(block.end)} · {Math.round(block.bpm)} BPM · {block.keyCamelot}
                             </small>
                             <div className="block-card-actions">
-                              <button type="button" className="btn-ghost block-add" onClick={() => handleAddBlock(block)}>+ Add to {activeDeck?.name ?? 'deck'}</button>
+                              <select
+                                className="block-deck-select"
+                                aria-label={`Destination deck for ${block.label} of ${block.trackName}`}
+                                value={activeDeck?.id ?? ''}
+                                onChange={(event) => setActiveDeckId(event.target.value)}
+                              >
+                                {validDecks.map((deck) => (
+                                  <option key={deck.id} value={deck.id}>{deck.name}</option>
+                                ))}
+                              </select>
                               <button
                                 type="button"
                                 className={`block-audition ${auditioning ? 'active' : ''}`}
@@ -1642,6 +1690,9 @@ function App() {
                                 {auditioning ? '■' : '▶'}
                               </button>
                             </div>
+                            <button type="button" className="btn-ghost block-add" onClick={() => handleAddBlock(block)}>
+                              + Add to {activeDeck?.name ?? 'deck'}
+                            </button>
                           </div>
                         );
                       })}
@@ -1758,6 +1809,7 @@ function App() {
                               <div className="deck-title">
                                 <span className="deck-badge">{deck.name}</span>
                                 <small>{deck.blocks.length} block{deck.blocks.length === 1 ? '' : 's'}</small>
+                                {activeDeck?.id === deck.id && <small className="deck-active-tag">Adding here</small>}
                               </div>
                               <div className="deck-head-actions">
                                 {deckClips.length > 0 && (
@@ -1800,7 +1852,7 @@ function App() {
                             </div>
 
                             {deck.blocks.length === 0 ? (
-                              <p className="deck-empty">Select this deck and add section blocks above to layer it in.</p>
+                              <p className="deck-empty">Choose {deck.name} in &ldquo;Add blocks to&rdquo; above (or click this card), then add section blocks to layer it in.</p>
                             ) : (
                               <div className="sequence-list">
                                 {deck.blocks.map((entry, index) => {
@@ -1821,7 +1873,20 @@ function App() {
                                           Source {formatTime(entry.block.start)}–{formatTime(entry.block.end)} · {formatTime(entry.block.duration)}
                                           {clip ? ` · plays ${formatTime(clip.startAt)}–${formatTime(clip.endAt)}` : ''}
                                         </small>
-                                        <div className="deck-block-controls">
+                                        <div className="deck-block-controls" onClick={(event) => event.stopPropagation()}>
+                                          {validDecks.length > 1 && (
+                                            <label className="deck-control" title="Move this block to another deck">
+                                              Deck
+                                              <select
+                                                value={deck.id}
+                                                onChange={(event) => handleMoveBlockToDeck(deck.id, entry.instanceId, event.target.value)}
+                                              >
+                                                {validDecks.map((option) => (
+                                                  <option key={option.id} value={option.id}>{option.name}</option>
+                                                ))}
+                                              </select>
+                                            </label>
+                                          )}
                                           <label className="deck-control" title="Join into this block from the previous block on this deck">
                                             Join
                                             <select

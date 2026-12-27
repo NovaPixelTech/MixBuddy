@@ -924,8 +924,52 @@
   text-overflow: ellipsis;
 }
 .block-detail { color: var(--text-dim); font-size: 0.67rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.block-target-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 14px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(163,255,18,0.25);
+  border-radius: 10px;
+  background: rgba(163,255,18,0.04);
+}
+.deck-target-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.deck-target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border: 1px solid var(--surface-border-2);
+  border-radius: 999px;
+  background: rgba(255,255,255,0.03);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--transition);
+}
+.deck-target-pill small { color: var(--text-dim); font-size: 0.64rem; font-weight: 400; }
+.deck-target-pill:hover { color: var(--text); background: rgba(255,255,255,0.08); }
+.deck-target-pill.active {
+  border-color: rgba(163,255,18,0.55);
+  background: rgba(163,255,18,0.15);
+  color: #e2ffc0;
+}
+.deck-target-pill.active small { color: #c5e8a0; }
 .block-card-actions { display: flex; gap: 6px; margin-top: 10px; }
-.block-add { flex: 1; padding: 7px 9px; font-size: 0.7rem; text-align: center; }
+.block-deck-select {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--surface-border-2);
+  border-radius: 8px;
+  background: rgba(0,0,0,0.28);
+  color: var(--text);
+  font-size: 0.69rem;
+}
+.block-add { width: 100%; margin-top: 6px; padding: 7px 9px; font-size: 0.7rem; text-align: center; }
 .block-audition {
   width: 34px;
   height: 32px;
@@ -1020,6 +1064,14 @@
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.04em;
+}
+.deck-active-tag {
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: rgba(163,255,18,0.16);
+  color: #d8ffac;
+  font-size: 0.6rem;
+  font-weight: 600;
 }
 .deck-head-actions { display: flex; gap: 4px; }
 .deck-offset-row {
@@ -1684,7 +1736,8 @@
   .field-row-2 { grid-template-columns: 1fr; gap: 16px; }
   .style-pills { grid-template-columns: 1fr; }
   .block-analyze-bar,
-  .block-default-row { align-items: flex-start; flex-direction: column; }
+  .block-default-row,
+  .block-target-row { align-items: flex-start; flex-direction: column; }
   .dropzone { flex-wrap: wrap; }
   .dropzone-badge { margin-left: 0; }
   .track-row { flex-wrap: wrap; }
