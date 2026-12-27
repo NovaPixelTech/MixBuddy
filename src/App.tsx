@@ -14,26 +14,23 @@ import {
   uid,
 } from './lib/audio';
 import { suggestCompatibleKeyGroup } from './lib/key';
-import {
-  buildManualMashupPlan,
-  buildMashupPlan,
-  chooseMashupStemPair,
-  inspectMashupPair,
-  makeDefaultManualSlots,
-  MASHUP_SAMPLE_BEATS,
-  MASHUP_STYLES,
-  renderMashupMp3,
-  type MashupEditorMode,
-  type MashupManualSettings,
-  type MashupPlan,
-  type MashupSettings,
-} from './lib/mashup';
+import { SectionBlockPlayer, renderSectionArrangementMp3 } from './lib/blockPlayer';
 import { analyzeTrackStructures } from './lib/mashupAi';
+import {
+  CROSSFADE_OPTIONS,
+  buildSectionBlocks,
+  crossfadeSecondsFor,
+  inspectBlockTransitions,
+  layoutBlocks,
+  makeSequenceEntry,
+  type CrossfadeId,
+  type SectionBlock,
+  type SequenceEntry,
+} from './lib/sectionBlocks';
 import {
   disposeVocalRemovalWorker,
   isMobileOrLowMemoryDevice,
   isWebKitBrowser,
-  makeTrackStems,
   makeSeparatedStemWav,
   type VocalStemMode,
 } from './lib/vocalRemoval';
@@ -72,14 +69,6 @@ type VocalRemovalOutput = {
   mode: VocalStemMode;
 };
 
-type MashupOutput = {
-  id: string;
-  number: number;
-  plan: MashupPlan;
-  url: string;
-  duration: number;
-};
-
 const MAX_SAVED_VERSIONS = 6;
 const VOCAL_RUN_ACTIVE_KEY = 'mixbuddy-vocal-run-active';
 
@@ -90,19 +79,6 @@ type LaneLayer = {
   endAt: number;
   band: string;
 };
-
-const MASHUP_SECTION_FALLBACKS = ['intro', 'verse', 'chorus', 'bridge', 'instrumental', 'outro'];
-const MANUAL_STEM_TOGGLES = [
-  { key: 'other', label: 'Other' },
-  { key: 'drums', label: 'Drums' },
-  { key: 'bass', label: 'Bass' },
-  { key: 'vocals', label: 'Guest vocal' },
-] as const;
-
-function mashupSectionOptions(track: Track | null, selected: string): string[] {
-  const labels = track?.sections?.map((section) => section.label) ?? [];
-  return [...new Set([...MASHUP_SECTION_FALLBACKS, ...labels, selected].filter(Boolean))];
-}
 
 function LayerTimeline({ tracks, layers, totalDuration, playhead }: {
   tracks: Track[];
@@ -176,23 +152,19 @@ function App() {
   });
   const [isRemovingVocals, setIsRemovingVocals] = useState(false);
 
-  const [mashupSelection, setMashupSelection] = useState<string[] | null>(null);
-  const [mashupSettings, setMashupSettings] = useState<MashupSettings>({ sampleBeats: 32, style: 'energy' });
-  const [mashupEditorMode, setMashupEditorMode] = useState<MashupEditorMode>('suggested');
-  const [manualMashupSettings, setManualMashupSettings] = useState<MashupManualSettings>(() => ({
-    hostTrackId: '',
-    guestTrackId: '',
-    sampleBeats: 32,
-    slots: makeDefaultManualSlots(),
-  }));
-  const [mashupOutputs, setMashupOutputs] = useState<MashupOutput[]>([]);
-  const [activeMashupId, setActiveMashupId] = useState<string | null>(null);
-  const [isMashupRendering, setIsMashupRendering] = useState(false);
-  const [mashupProgress, setMashupProgress] = useState(0);
-  const [mashupMessage, setMashupMessage] = useState('');
-  const [mashupIsPlaying, setMashupIsPlaying] = useState(false);
-  const [mashupPlayhead, setMashupPlayhead] = useState(0);
-  const [mashupDuration, setMashupDuration] = useState(0);
+  const [mashupTrackSelection, setMashupTrackSelection] = useState<string[] | null>(null);
+  const [blockLibraryFilter, setBlockLibraryFilter] = useState('all');
+  const [isAnalyzingSections, setIsAnalyzingSections] = useState(false);
+  const [sectionProgress, setSectionProgress] = useState(0);
+  const [sectionMessage, setSectionMessage] = useState('');
+  const [blockSequence, setBlockSequence] = useState<SequenceEntry[]>([]);
+  const [crossfadeId, setCrossfadeId] = useState<CrossfadeId>('short');
+  const [isBlockPlaying, setIsBlockPlaying] = useState(false);
+  const [blockPlayhead, setBlockPlayhead] = useState(0);
+  const [auditioningBlockId, setAuditioningBlockId] = useState<string | null>(null);
+  const [isExportingBlocks, setIsExportingBlocks] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [blockExportUrl, setBlockExportUrl] = useState<string | null>(null);
 
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -204,14 +176,13 @@ function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
-  const mashupAudioRef = useRef<HTMLAudioElement>(null);
   const vocalOutputUrlRef = useRef<string | null>(null);
   const versionUrlsRef = useRef(new Set<string>());
   const versionCounterRef = useRef(0);
   const generationTokenRef = useRef(0);
-  const mashupUrlsRef = useRef(new Set<string>());
-  const mashupCounterRef = useRef(0);
-  const mashupGenerationTokenRef = useRef(0);
+  const sectionAnalysisTokenRef = useRef(0);
+  const blockPlayerRef = useRef<SectionBlockPlayer | null>(null);
+  const blockExportUrlRef = useRef<string | null>(null);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
   const suggestedTrackIds = useMemo(
@@ -234,32 +205,51 @@ function App() {
   const activeVersion = versions.find((version) => version.id === activeVersionId) ?? null;
   const plan = activeVersion?.plan ?? null;
   const mixUrl = activeVersion?.url ?? null;
-  const mashupSelectedIds = useMemo(() => readyTracks
-    .filter((track) => !mashupSelection || mashupSelection.includes(track.id))
-    .map((track) => track.id), [readyTracks, mashupSelection]);
-  const activeMashup = mashupOutputs.find((output) => output.id === activeMashupId) ?? null;
-  const mashupUrl = activeMashup?.url ?? null;
-  const mashupPlan = activeMashup?.plan ?? null;
-  const suggestedMashupPair = useMemo(
-    () => chooseMashupStemPair(readyTracks, mashupSettings, 0),
-    [readyTracks, mashupSettings],
+  const mashupTrackIds = useMemo(() => readyTracks
+    .filter((track) => !mashupTrackSelection || mashupTrackSelection.includes(track.id))
+    .map((track) => track.id), [readyTracks, mashupTrackSelection]);
+  const selectedMashupTracks = useMemo(
+    () => readyTracks.filter((track) => mashupTrackIds.includes(track.id)),
+    [readyTracks, mashupTrackIds],
   );
-  const manualHostTrack = readyTracks.find((track) => track.id === manualMashupSettings.hostTrackId)
-    ?? suggestedMashupPair?.host
-    ?? readyTracks[0]
-    ?? null;
-  const manualGuestCandidate = readyTracks.find((track) => track.id === manualMashupSettings.guestTrackId)
-    ?? suggestedMashupPair?.guest
-    ?? readyTracks.find((track) => track.id !== manualHostTrack?.id)
-    ?? null;
-  const manualGuestTrack = manualGuestCandidate?.id !== manualHostTrack?.id
-    ? manualGuestCandidate
-    : readyTracks.find((track) => track.id !== manualHostTrack?.id) ?? null;
-  const manualStemsReady = Boolean(manualHostTrack?.stems && manualGuestTrack?.stems
-    && manualHostTrack.id !== manualGuestTrack.id);
-  const manualCompatibility = manualHostTrack && manualGuestTrack && manualHostTrack.id !== manualGuestTrack.id
-    ? inspectMashupPair(manualHostTrack, manualGuestTrack)
-    : null;
+  const allSectionBlocks = useMemo(() => buildSectionBlocks(readyTracks), [readyTracks]);
+  const sectionBlocks = useMemo(
+    () => allSectionBlocks.filter((block) => mashupTrackIds.includes(block.trackId)),
+    [allSectionBlocks, mashupTrackIds],
+  );
+  const filteredSectionBlocks = useMemo(
+    () => blockLibraryFilter === 'all'
+      ? sectionBlocks
+      : sectionBlocks.filter((block) => block.trackId === blockLibraryFilter),
+    [sectionBlocks, blockLibraryFilter],
+  );
+  const analyzedTrackCount = readyTracks.filter((track) => track.sections?.length).length;
+  const validBlockSequence = useMemo(() => {
+    const validIds = new Set(allSectionBlocks.map((block) => block.id));
+    return blockSequence.filter((entry) => validIds.has(entry.block.id));
+  }, [allSectionBlocks, blockSequence]);
+  const crossfadeSeconds = crossfadeSecondsFor(crossfadeId);
+  const blockLayout = useMemo(
+    () => layoutBlocks(validBlockSequence, crossfadeSeconds),
+    [validBlockSequence, crossfadeSeconds],
+  );
+  const transitionHints = useMemo(() => inspectBlockTransitions(
+    validBlockSequence,
+    new Map(readyTracks.flatMap((track) => (
+      track.analysis ? [[track.id, track.analysis.key] as const] : []
+    ))),
+    new Map(readyTracks.map((track) => [track.id, track.analysis?.bpm ?? 0])),
+  ), [validBlockSequence, readyTracks]);
+  const notableTransitions = transitionHints.filter(
+    (hint) => !hint.compatible || hint.bpmDeltaPercent > 8,
+  );
+  const activeBlockIndex = useMemo(() => {
+    for (let i = blockLayout.slots.length - 1; i >= 0; i--) {
+      const slot = blockLayout.slots[i];
+      if (blockPlayhead >= slot.startAt && blockPlayhead < slot.endAt) return i;
+    }
+    return -1;
+  }, [blockLayout.slots, blockPlayhead]);
   const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
   const isConstrainedDevice = useMemo(() => isMobileOrLowMemoryDevice(), []);
   const isWebKit = useMemo(() => isWebKitBrowser(), []);
@@ -286,39 +276,65 @@ function App() {
     disposeVocalRemovalWorker();
   }, []);
 
+  useEffect(() => () => {
+    blockPlayerRef.current?.dispose();
+    if (blockExportUrlRef.current) URL.revokeObjectURL(blockExportUrlRef.current);
+  }, []);
+
+  // Drive the playhead smoothly while the real-time block sequencer is running.
   useEffect(() => {
-    const urls = mashupUrlsRef.current;
-    return () => {
-      for (const url of urls) URL.revokeObjectURL(url);
+    if (!isBlockPlaying) return;
+    let frame = 0;
+    const tick = () => {
+      if (blockPlayerRef.current) setBlockPlayhead(blockPlayerRef.current.currentTime);
+      frame = requestAnimationFrame(tick);
     };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [isBlockPlaying]);
+
+  const stopBlockPlayback = useCallback(() => {
+    const player = blockPlayerRef.current;
+    player?.stop();
+    player?.stopPreview();
+    setAuditioningBlockId(null);
+    setIsBlockPlaying(false);
+    setBlockPlayhead(0);
+  }, []);
+
+  const getBlockPlayer = useCallback(() => {
+    if (!blockPlayerRef.current) {
+      blockPlayerRef.current = new SectionBlockPlayer(() => {
+        setIsBlockPlaying(false);
+        setBlockPlayhead(blockPlayerRef.current?.duration ?? 0);
+      });
+    }
+    return blockPlayerRef.current;
   }, []);
 
   const clearGeneratedVersions = useCallback(() => {
     generationTokenRef.current++;
-    mashupGenerationTokenRef.current++;
+    sectionAnalysisTokenRef.current++;
     versionCounterRef.current = 0;
-    mashupCounterRef.current = 0;
     audioRef.current?.pause();
-    mashupAudioRef.current?.pause();
+    blockPlayerRef.current?.stop();
     for (const version of versions) {
       URL.revokeObjectURL(version.url);
       versionUrlsRef.current.delete(version.url);
-    }
-    for (const output of mashupOutputs) {
-      URL.revokeObjectURL(output.url);
-      mashupUrlsRef.current.delete(output.url);
     }
     setVersions([]);
     setActiveVersionId(null);
     setIsPlaying(false);
     setPlayhead(0);
     setDuration(0);
-    setMashupOutputs([]);
-    setActiveMashupId(null);
-    setMashupIsPlaying(false);
-    setMashupPlayhead(0);
-    setMashupDuration(0);
-  }, [versions, mashupOutputs]);
+    stopBlockPlayback();
+    setBlockSequence([]);
+    setBlockExportUrl(null);
+    if (blockExportUrlRef.current) {
+      URL.revokeObjectURL(blockExportUrlRef.current);
+      blockExportUrlRef.current = null;
+    }
+  }, [versions, stopBlockPlayback]);
 
   const updateTrack = useCallback((id: string, patch: Partial<Track>) => {
     setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
@@ -408,8 +424,7 @@ function App() {
     setRenderProgress(0);
     setIsPlaying(false);
     audioRef.current?.pause();
-    mashupAudioRef.current?.pause();
-    setMashupIsPlaying(false);
+    stopBlockPlayback();
     const generationToken = ++generationTokenRef.current;
     try {
       // Use the current tracks list order but only ready ones
@@ -466,8 +481,11 @@ function App() {
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
-      mashupAudioRef.current?.pause();
-      setMashupIsPlaying(false);
+      const player = blockPlayerRef.current;
+      player?.stop();
+      player?.stopPreview();
+      setAuditioningBlockId(null);
+      setIsBlockPlaying(false);
       try {
         await audio.play();
         setIsPlaying(true);
@@ -506,342 +524,169 @@ function App() {
   };
 
   const toggleMashupTrack = (id: string) => {
-    setMashupSelection((prev) => {
+    setMashupTrackSelection((prev) => {
       const current = prev ?? readyTracks.map((track) => track.id);
       return current.includes(id) ? current.filter((item) => item !== id) : [...current, id];
     });
+    setBlockLibraryFilter((prev) => (prev === id ? 'all' : prev));
   };
 
-  const selectAllMashupTracks = () => setMashupSelection(null);
-  const clearMashupSelection = () => setMashupSelection([]);
+  const selectAllMashupTracks = () => setMashupTrackSelection(null);
+  const clearMashupSelection = () => setMashupTrackSelection([]);
 
-  const updateManualSlot = (
-    index: number,
-    patch: Partial<MashupManualSettings['slots'][number]>,
-  ) => {
-    setManualMashupSettings((previous) => ({
-      ...previous,
-      slots: previous.slots.map((slot, slotIndex) => (
-        slotIndex === index ? { ...slot, ...patch } : slot
-      )),
-    }));
-  };
-
-  const addManualSlot = () => {
-    setManualMashupSettings((previous) => ({
-      ...previous,
-      slots: previous.slots.length >= 12
-        ? previous.slots
-        : [...previous.slots, {
-          hostSection: 'chorus',
-          guestSection: 'chorus',
-          other: true,
-          drums: true,
-          bass: true,
-          vocals: true,
-        }],
-    }));
-  };
-
-  const removeManualSlot = () => {
-    setManualMashupSettings((previous) => ({
-      ...previous,
-      slots: previous.slots.length > 1 ? previous.slots.slice(0, -1) : previous.slots,
-    }));
-  };
-
-  const resetManualSlots = () => {
-    setManualMashupSettings((previous) => ({
-      ...previous,
-      slots: makeDefaultManualSlots(),
-    }));
-  };
-
-  const changeManualHost = (hostTrackId: string) => {
-    setManualMashupSettings((previous) => ({
-      ...previous,
-      hostTrackId,
-      guestTrackId: previous.guestTrackId === hostTrackId
-        ? (readyTracks.find((track) => track.id !== hostTrackId)?.id ?? '')
-        : previous.guestTrackId,
-    }));
-  };
-
-  const changeManualGuest = (guestTrackId: string) => {
-    setManualMashupSettings((previous) => ({ ...previous, guestTrackId }));
-  };
-
-  const prepareMashupSources = async (
-    sourceTracks: Track[],
-    pair: { host: Track; guest: Track } | null,
-  ): Promise<Track[]> => {
-    let prepared = [...sourceTracks];
-    if (!pair) return prepared;
-    if (isConstrainedDevice) {
-      setMashupMessage('Mobile-safe mode · using lightweight full-mix planner');
-      return prepared.map((track) => ({ ...track, stems: undefined }));
+  const handleAnalyzeSections = async (force = false) => {
+    const targets = selectedMashupTracks.filter((track) => track.buffer && track.analysis);
+    if (!targets.length) {
+      showToast('Select at least one ready track to analyze.');
+      return;
     }
-
-    const preparedById = new Map(prepared.map((track) => [track.id, track]));
+    stopBlockPlayback();
+    if (force) setBlockSequence([]);
+    setIsAnalyzingSections(true);
+    setSectionProgress(0);
+    setSectionMessage('Loading local section model…');
+    const token = ++sectionAnalysisTokenRef.current;
     try {
-      setMashupMessage('Analyzing verse, chorus and bridge sections locally…');
-      const structured = await analyzeTrackStructures([pair.host, pair.guest], (progress, message) => {
-        setMashupProgress(Math.min(0.2, 0.02 + progress * 0.5));
-        setMashupMessage(message);
-      });
-      for (const track of structured) preparedById.set(track.id, track);
+      const analyzed = await analyzeTrackStructures(targets, (progress, message) => {
+        setSectionProgress(progress);
+        setSectionMessage(message);
+      }, force);
+      if (token !== sectionAnalysisTokenRef.current) return;
+      const byId = new Map(analyzed.map((track) => [track.id, track]));
+      setTracks((previous) => previous.map((track) => byId.get(track.id) ?? track));
+      const total = analyzed.reduce((count, track) => count + (track.sections?.length ?? 0), 0);
+      showToast(total
+        ? `${total} whole section${total === 1 ? '' : 's'} available across ${analyzed.length} track${analyzed.length === 1 ? '' : 's'}.`
+        : 'No clear sections found — try another track or re-analyze.');
     } catch (error) {
-      console.warn('Local section analysis unavailable; continuing with beat-grid analysis.', error);
-      setMashupMessage('Section AI unavailable · using beat-grid fallback');
+      console.error(error);
+      showToast('Local section analysis failed. Please try again.');
+    } finally {
+      setIsAnalyzingSections(false);
+      setSectionProgress(0);
+      setSectionMessage('');
     }
+  };
 
-    for (const id of [pair.host.id, pair.guest.id]) {
-      const track = preparedById.get(id);
-      if (!track?.buffer || track.stems) continue;
-      try {
-        setMashupMessage(`Separating stems locally · ${track.name}`);
-        const stems = await makeTrackStems(track.buffer, (progress, message) => {
-          setMashupProgress(0.2 + progress * 0.42 / 2);
-          setMashupMessage(message);
-        });
-        preparedById.set(id, { ...track, stems });
-      } catch (error) {
-        console.warn(`Could not separate ${track.name}; using full-mix fallback.`, error);
-        setMashupMessage('Stem separation unavailable · using full-mix fallback');
-      }
-    }
-    const activeStemIds = new Set([pair.host.id, pair.guest.id]);
-    prepared = prepared.map((track) => {
-      const next = preparedById.get(track.id) ?? track;
-      return activeStemIds.has(track.id) ? next : { ...next, stems: undefined };
+  const handleAddBlock = (block: SectionBlock) => {
+    stopBlockPlayback();
+    setBlockExportUrl(null);
+    setBlockSequence((previous) => [...previous, makeSequenceEntry(block)]);
+  };
+
+  const handleMoveBlock = (index: number, direction: -1 | 1) => {
+    stopBlockPlayback();
+    setBlockSequence((previous) => {
+      const target = index + direction;
+      if (target < 0 || target >= previous.length) return previous;
+      const copy = [...previous];
+      const [item] = copy.splice(index, 1);
+      copy.splice(target, 0, item);
+      return copy;
     });
-    setTracks((previous) => previous.map((track) => preparedById.get(track.id) ?? track));
-    return prepared;
   };
 
-  const handleGenerateMashup = async () => {
-    if (mashupSelectedIds.length < 2) {
-      showToast('Select at least 2 ready tracks to build a mashup.');
+  const handleRemoveBlock = (instanceId: string) => {
+    stopBlockPlayback();
+    setBlockSequence((previous) => previous.filter((entry) => entry.instanceId !== instanceId));
+  };
+
+  const handleAuditionBlock = (block: SectionBlock) => {
+    const player = getBlockPlayer();
+    const key = `${block.id}:${block.start}`;
+    if (auditioningBlockId === key) {
+      player.stopPreview();
+      setAuditioningBlockId(null);
       return;
     }
-    const chosen = readyTracks.filter((track) => mashupSelectedIds.includes(track.id));
-    setIsMashupRendering(true);
-    setMashupProgress(0);
-    setMashupMessage('Choosing a host and guest role…');
+    const buffer = readyTracks.find((track) => track.id === block.trackId)?.buffer;
+    if (!buffer) return;
+    player.stop();
+    setIsBlockPlaying(false);
+    void player.audition(buffer, block.start, block.duration, () => setAuditioningBlockId(null))
+      .then(() => setAuditioningBlockId(key))
+      .catch((error) => {
+        console.error(error);
+        showToast('Could not preview this section.');
+      });
+  };
+
+  const handleToggleBlockPlay = async () => {
+    const player = getBlockPlayer();
+    if (player.isPlaying) {
+      const position = player.pause();
+      setIsBlockPlaying(false);
+      setBlockPlayhead(position);
+      return;
+    }
+    if (!validBlockSequence.length) {
+      showToast('Add section blocks to your timeline first.');
+      return;
+    }
+    const buffers = new Map(readyTracks.flatMap((track) => (
+      track.buffer ? [[track.id, track.buffer] as const] : []
+    )));
+    player.stopPreview();
+    setAuditioningBlockId(null);
     audioRef.current?.pause();
     setIsPlaying(false);
-    mashupAudioRef.current?.pause();
-    setMashupIsPlaying(false);
-    const token = ++mashupGenerationTokenRef.current;
-    try {
-      const variation = mashupCounterRef.current;
-      const pair = chooseMashupStemPair(chosen, mashupSettings, variation);
-      const prepared = await prepareMashupSources(chosen, pair);
-
-      setMashupProgress(0.62);
-      setMashupMessage('Arranging section-aware phrases…');
-      const nextPlan = buildMashupPlan(prepared, mashupSelectedIds, mashupSettings, variation);
-      await new Promise((r) => setTimeout(r, 40));
-      const buffer = await renderMashupMp3(prepared, nextPlan, (p) => {
-        setMashupProgress(0.62 + p * 0.38);
-        setMashupMessage('Rendering the final local mashup…');
-      });
-      if (token !== mashupGenerationTokenRef.current) return;
-      const url = URL.createObjectURL(buffer);
-      mashupUrlsRef.current.add(url);
-      const nextNumber = variation + 1;
-      const output: MashupOutput = {
-        id: `mashup-${nextNumber}`,
-        number: nextNumber,
-        plan: nextPlan,
-        url,
-        duration: nextPlan.totalDuration,
-      };
-      mashupCounterRef.current = nextNumber;
-      const nextOutputs = [...mashupOutputs, output];
-      if (nextOutputs.length > MAX_SAVED_VERSIONS) {
-        const [oldest] = nextOutputs;
-        URL.revokeObjectURL(oldest.url);
-        mashupUrlsRef.current.delete(oldest.url);
-        nextOutputs.shift();
-      }
-      setMashupOutputs(nextOutputs);
-      setActiveMashupId(output.id);
-      setMashupDuration(nextPlan.totalDuration);
-      setMashupPlayhead(0);
-      showToast(`${nextPlan.mode === 'stem-aware' ? 'Stem-aware' : 'Full-mix'} mashup version ${nextNumber} is ready.`);
-    } catch (err) {
-      console.error(err);
-      showToast('Something went wrong while rendering the mashup.');
-    } finally {
-      setIsMashupRendering(false);
-      setMashupProgress(1);
-      setMashupMessage('');
-    }
-  };
-
-  const handleGenerateManualMashup = async () => {
-    if (isConstrainedDevice) {
-      showToast('Manual stem editing needs a desktop/laptop because stem extraction is memory-intensive.');
-      return;
-    }
-    const host = manualHostTrack;
-    const guest = manualGuestTrack;
-    if (!host || !guest || host.id === guest.id) {
-      showToast('Choose different host and guest tracks.');
-      return;
-    }
-    const selectedIds = [...new Set([...mashupSelectedIds, host.id, guest.id])];
-    const chosen = readyTracks.filter((track) => selectedIds.includes(track.id));
-    setIsMashupRendering(true);
-    setMashupProgress(0);
-    setMashupMessage('Preparing the manual stem editor…');
-    audioRef.current?.pause();
-    setIsPlaying(false);
-    mashupAudioRef.current?.pause();
-    setMashupIsPlaying(false);
-    const token = ++mashupGenerationTokenRef.current;
-    try {
-      const prepared = await prepareMashupSources(chosen, { host, guest });
-      const preparedHost = prepared.find((track) => track.id === host.id);
-      const preparedGuest = prepared.find((track) => track.id === guest.id);
-      if (!preparedHost?.stems || !preparedGuest?.stems) {
-        showToast('Stem preparation failed. Try shorter tracks or use the suggested mode.');
-        return;
-      }
-      setMashupProgress(0.62);
-      setMashupMessage('Rendering your manual stem arrangement…');
-      const manualPlan = buildManualMashupPlan(prepared, selectedIds, {
-        ...manualMashupSettings,
-        hostTrackId: host.id,
-        guestTrackId: guest.id,
-      });
-      const buffer = await renderMashupMp3(prepared, manualPlan, (progress) => {
-        setMashupProgress(0.62 + progress * 0.38);
-        setMashupMessage('Rendering your manual stem arrangement…');
-      });
-      if (token !== mashupGenerationTokenRef.current) return;
-      const url = URL.createObjectURL(buffer);
-      mashupUrlsRef.current.add(url);
-      const nextNumber = mashupCounterRef.current + 1;
-      const output: MashupOutput = {
-        id: `mashup-${nextNumber}`,
-        number: nextNumber,
-        plan: manualPlan,
-        url,
-        duration: manualPlan.totalDuration,
-      };
-      mashupCounterRef.current = nextNumber;
-      const nextOutputs = [...mashupOutputs, output];
-      if (nextOutputs.length > MAX_SAVED_VERSIONS) {
-        const [oldest] = nextOutputs;
-        URL.revokeObjectURL(oldest.url);
-        mashupUrlsRef.current.delete(oldest.url);
-        nextOutputs.shift();
-      }
-      setMashupOutputs(nextOutputs);
-      setActiveMashupId(output.id);
-      setMashupDuration(manualPlan.totalDuration);
-      setMashupPlayhead(0);
-      showToast(`Manual mashup version ${nextNumber} is ready.`);
-    } catch (error) {
-      console.error(error);
-      showToast('Something went wrong while rendering the manual mashup.');
-    } finally {
-      setIsMashupRendering(false);
-      setMashupProgress(1);
-      setMashupMessage('');
-    }
-  };
-
-  const handlePrepareManualSources = async () => {
-    if (isConstrainedDevice) {
-      showToast('Manual stem editing needs a desktop/laptop because stem extraction is memory-intensive.');
-      return;
-    }
-    const host = manualHostTrack;
-    const guest = manualGuestTrack;
-    if (!host || !guest || host.id === guest.id) {
-      showToast('Choose different host and guest tracks.');
-      return;
-    }
-    const selectedIds = [...new Set([...mashupSelectedIds, host.id, guest.id])];
-    const chosen = readyTracks.filter((track) => selectedIds.includes(track.id));
-    setIsMashupRendering(true);
-    setMashupProgress(0);
-    setMashupMessage('Preparing stems and section labels locally…');
-    audioRef.current?.pause();
-    setIsPlaying(false);
-    mashupAudioRef.current?.pause();
-    setMashupIsPlaying(false);
-    const token = ++mashupGenerationTokenRef.current;
-    try {
-      const prepared = await prepareMashupSources(chosen, { host, guest });
-      if (token !== mashupGenerationTokenRef.current) return;
-      const preparedHost = prepared.find((track) => track.id === host.id);
-      const preparedGuest = prepared.find((track) => track.id === guest.id);
-      showToast(preparedHost?.stems && preparedGuest?.stems
-        ? 'Stems and LinkSeg section labels are ready.'
-        : 'Section labels are ready, but stem separation needs another attempt.');
-    } catch (error) {
-      console.error(error);
-      showToast('Could not prepare the local stems and section labels.');
-    } finally {
-      setIsMashupRendering(false);
-      setMashupProgress(1);
-      setMashupMessage('');
-    }
-  };
-
-  const selectMashupOutput = (output: MashupOutput) => {
-    mashupAudioRef.current?.pause();
-    setActiveMashupId(output.id);
-    setMashupDuration(output.duration);
-    setMashupPlayhead(0);
-    setMashupIsPlaying(false);
-  };
-
-  const toggleMashupPlay = async () => {
-    const audio = mashupAudioRef.current;
-    if (!audio) return;
-    if (audio.paused) {
-      audioRef.current?.pause();
-      setIsPlaying(false);
-      try {
-        await audio.play();
-        setMashupIsPlaying(true);
-      } catch {
-        /* ignore */
-      }
+    const resumeAt = blockPlayhead >= blockLayout.totalDuration - 0.05 ? 0 : blockPlayhead;
+    const started = player.play(validBlockSequence, buffers, crossfadeSeconds, resumeAt);
+    if (started) {
+      setIsBlockPlaying(true);
+      setBlockPlayhead(resumeAt);
     } else {
-      audio.pause();
-      setMashupIsPlaying(false);
+      showToast('Could not start playback of these sections.');
     }
   };
 
-  const onMashupTimeUpdate = () => {
-    const audio = mashupAudioRef.current;
-    if (!audio) return;
-    setMashupPlayhead(audio.currentTime);
-    setMashupDuration(audio.duration || mashupDuration);
+  const handleSeekBlocks = (time: number) => {
+    setBlockPlayhead(time);
+    const player = blockPlayerRef.current;
+    if (!player?.isPlaying) return;
+    const buffers = new Map(readyTracks.flatMap((track) => (
+      track.buffer ? [[track.id, track.buffer] as const] : []
+    )));
+    player.play(validBlockSequence, buffers, crossfadeSeconds, time);
   };
 
-  const onMashupSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const audio = mashupAudioRef.current;
-    if (!audio) return;
-    const t = Number(e.target.value);
-    audio.currentTime = t;
-    setMashupPlayhead(t);
+  const handleExportBlocks = async () => {
+    if (!validBlockSequence.length) {
+      showToast('Add section blocks to your timeline first.');
+      return;
+    }
+    setIsExportingBlocks(true);
+    setExportProgress(0);
+    try {
+      const buffers = new Map(readyTracks.flatMap((track) => (
+        track.buffer ? [[track.id, track.buffer] as const] : []
+      )));
+      const blob = await renderSectionArrangementMp3(
+        validBlockSequence,
+        buffers,
+        crossfadeSeconds,
+        (progress) => setExportProgress(progress),
+      );
+      if (blockExportUrlRef.current) URL.revokeObjectURL(blockExportUrlRef.current);
+      const url = URL.createObjectURL(blob);
+      blockExportUrlRef.current = url;
+      setBlockExportUrl(url);
+      showToast('Your section mashup MP3 is ready to download.');
+    } catch (error) {
+      console.error(error);
+      showToast('Could not export this arrangement.');
+    } finally {
+      setIsExportingBlocks(false);
+      setExportProgress(0);
+    }
   };
 
-  const downloadMashup = () => {
-    if (!mashupUrl || !activeMashup) return;
-    const a = document.createElement('a');
-    a.href = mashupUrl;
-    a.download = `mixbuddy-mashup-v${activeMashup.number}-${new Date().toISOString().slice(0, 10)}.mp3`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+  const downloadBlockMashup = () => {
+    if (!blockExportUrl) return;
+    const link = document.createElement('a');
+    link.href = blockExportUrl;
+    link.download = `mixbuddy-section-mashup-${new Date().toISOString().slice(0, 10)}.mp3`;
+    link.click();
   };
 
   const handleRemoveVocals = async () => {
@@ -987,7 +832,7 @@ function App() {
             <span className="hero-title-accent"> Get a real mix.</span>
           </h1>
           <p className="hero-lead">
-            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phase-locked phrase transitions, smooth EQ bass swaps and clean mastering &mdash; or builds a mood- and climax-matched mashup from your selected tracks. All local, all in your browser.
+            MixBuddy detects beats and energy, sequences tracks by tempo continuity and the style's energy arc, then beatmatches them with phase-locked phrase transitions, smooth EQ bass swaps and clean mastering &mdash; or lets LinkSeg label whole sections of your tracks so you can arrange them as intact blocks and play your own mashup in real time. All local, all in your browser.
           </p>
           <div className="hero-stats">
             <div className="stat">
@@ -1572,9 +1417,9 @@ function App() {
         <section className="panel panel-mashup">
           <div className="panel-head">
             <div>
-              <p className="panel-step">05 / Mashup studio</p>
-              <h2 className="panel-title">Build a mashup</h2>
-              <p className="panel-sub">Pick the tracks and phrase length. Desktop browsers can use local stem separation and section AI to build a host-instrumental / guest-vocal mashup; phones keep a lightweight fallback.</p>
+              <p className="panel-step">05 / Section-block mashup</p>
+              <h2 className="panel-title">Build your own mashup</h2>
+              <p className="panel-sub">LinkSeg finds whole sections &mdash; intro, verse, chorus, bridge, outro &mdash; and gives you the intact regions as blocks. Sequence them yourself and play your custom mashup in real time. No stems, no slicing, no uploads.</p>
               <p className="mashup-ai-attribution">
                 Local section AI: <a href="https://github.com/morgan76/LinkSeg" target="_blank" rel="noreferrer">LinkSeg</a> · M. Buisson, B. McFee &amp; S. Essid · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC-BY 4.0</a>
               </p>
@@ -1596,12 +1441,12 @@ function App() {
             <>
               <div className="field">
                 <div className="field-row">
-                  <span className="field-label">Tracks in this mashup</span>
-                  <span className="field-value">{mashupSelectedIds.length}/{readyTracks.length}</span>
+                  <span className="field-label">Tracks to analyze &amp; use</span>
+                  <span className="field-value">{mashupTrackIds.length}/{readyTracks.length} · {analyzedTrackCount} labeled</span>
                 </div>
                 <div className="mashup-track-grid">
                   {readyTracks.map((track) => {
-                    const active = mashupSelectedIds.includes(track.id);
+                    const active = mashupTrackIds.includes(track.id);
                     const a = track.analysis;
                     return (
                       <button
@@ -1614,7 +1459,7 @@ function App() {
                         <span className="mashup-chip-dot" style={{ background: makeIdColor(track.id) }} />
                         <span className="mashup-chip-text">
                           <strong>{track.name}</strong>
-                          <small>{a ? `${Math.round(a.bpm)} BPM · ${a.mood} · ${a.key.camelot}` : 'Analyzing…'}</small>
+                          <small>{a ? `${Math.round(a.bpm)} BPM · ${a.mood} · ${a.key.camelot}` : 'Analyzing…'} · {track.sections?.length ?? 0} sections</small>
                         </span>
                         <span className="mashup-chip-check" aria-hidden="true">{active ? '✓' : ''}</span>
                       </button>
@@ -1623,385 +1468,282 @@ function App() {
                 </div>
               </div>
 
-              <div className="mashup-editor-tabs" role="tablist" aria-label="Mashup workflow">
+              <div className="block-analyze-bar">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={mashupEditorMode === 'suggested'}
-                  className={`mashup-editor-tab ${mashupEditorMode === 'suggested' ? 'active' : ''}`}
-                  onClick={() => setMashupEditorMode('suggested')}
+                  className={`btn-secondary ${isAnalyzingSections ? 'is-working' : ''}`}
+                  onClick={() => void handleAnalyzeSections(false)}
+                  disabled={isAnalyzingSections || !mashupTrackIds.length}
                 >
-                  AI suggestion
-                  <small>Ranked starting point</small>
+                  {isAnalyzingSections ? (
+                    <>
+                      <span className="spinner" />
+                      {sectionMessage || 'Analyzing sections…'} {Math.round(sectionProgress * 100)}%
+                    </>
+                  ) : analyzedTrackCount < mashupTrackIds.length
+                    ? 'Analyze sections with LinkSeg'
+                    : 'Analyze newly selected tracks'}
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mashupEditorMode === 'manual'}
-                  className={`mashup-editor-tab ${mashupEditorMode === 'manual' ? 'active' : ''}`}
-                  onClick={() => setMashupEditorMode('manual')}
-                >
-                  Manual stem editor
-                  <small>Arrange phrase slots yourself</small>
-                </button>
+                {analyzedTrackCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void handleAnalyzeSections(true)}
+                    disabled={isAnalyzingSections || !mashupTrackIds.length}
+                  >
+                    Re-analyze selected
+                  </button>
+                )}
+                <span>
+                  {isAnalyzingSections
+                    ? 'Running locally on this device…'
+                    : sectionBlocks.length
+                      ? `${sectionBlocks.length} whole section${sectionBlocks.length === 1 ? '' : 's'} ready to arrange.`
+                      : 'LinkSeg labels whole regions locally; original audio and keys stay untouched.'}
+                </span>
               </div>
 
-              {mashupEditorMode === 'suggested' ? (
-                <>
-                  <div className="mashup-controls">
-                    <label className="field">
-                      <span className="field-label">Sample phrase length</span>
-                      <div className="mini-pills">
-                        {MASHUP_SAMPLE_BEATS.map((beats) => (
-                          <button
-                            key={beats}
-                            type="button"
-                            className={`mini-pill ${mashupSettings.sampleBeats === beats ? 'active' : ''}`}
-                            onClick={() => setMashupSettings((p) => ({ ...p, sampleBeats: beats }))}
-                          >
-                            {beats} beats
-                          </button>
-                        ))}
-                      </div>
-                      <p className="duration-help">Climax phrases are cut on the bar grid and locked to one shared tempo — original keys, no time-stretch.</p>
-                    </label>
-                    <label className="field">
-                      <span className="field-label">Mashup approach</span>
-                      <div className="style-pills mashup-style-pills">
-                        {MASHUP_STYLES.map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            className={`style-pill ${mashupSettings.style === s.id ? 'active' : ''}`}
-                            onClick={() => setMashupSettings((p) => ({ ...p, style: s.id }))}
-                          >
-                            <span className="style-pill-name">{s.name}</span>
-                            <span className="style-pill-desc">{s.desc}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </label>
-                  </div>
-
-                  <div className="generate-box">
-                    <button
-                      type="button"
-                      className={`btn-generate ${isMashupRendering ? 'is-working' : ''}`}
-                      onClick={() => void handleGenerateMashup()}
-                      disabled={isMashupRendering || analyzing || mashupSelectedIds.length < 2}
-                    >
-                      <span className="btn-generate-glow" />
-                      <span className="btn-generate-inner">
-                        {isMashupRendering ? (
-                          <>
-                            <span className="spinner" />
-                            {mashupMessage || 'Building mashup…'} {Math.round(mashupProgress * 100)}%
-                          </>
-                        ) : analyzing ? (
-                          <>
-                            <span className="spinner" />
-                            Analyzing tracks…
-                          </>
-                        ) : (
-                          <>
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 15V9m4 9V6m4 12V3m4 15V9m4 6V6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
-                            {mashupOutputs.length ? 'Generate another mashup' : 'Generate Mashup'}
-                          </>
-                        )}
-                      </span>
-                    </button>
-                    <p className="generate-note">
-                      {mashupSelectedIds.length < 2
-                        ? 'Select at least 2 ready tracks to build a mashup.'
-                        : isConstrainedDevice
-                          ? `${mashupSelectedIds.length} tracks selected · mobile-safe full-mix fallback (no heavy stem model).`
-                          : `${mashupSelectedIds.length} tracks selected · local AI chooses a host + guest, labels sections, separates stems and ranks musical phrases.`}
-                    </p>
-                  </div>
-                </>
+              {sectionBlocks.length === 0 ? (
+                <div className="empty-hint block-empty">
+                  <div className="empty-notes" aria-hidden="true"><span>♪</span><span>♫</span><span>♩</span></div>
+                  <p>{isAnalyzingSections
+                    ? 'Labeling whole sections with LinkSeg…'
+                    : 'Run LinkSeg section analysis above to turn your tracks into playable whole-region blocks.'}</p>
+                </div>
               ) : (
-                <div className="manual-editor">
-                  <p className="manual-editor-intro">
-                    Choose a host instrumental and guest vocal, then decide which stems play in each bar-locked phrase slot. Audio stays local; rendering prepares HTDemucs stems and LinkSeg section labels on this device.
-                  </p>
-
-                  <div className="manual-pair-grid">
-                    <label className="field">
-                      <span className="field-label">Host instrumental</span>
-                      <select
-                        className="vocal-select"
-                        value={manualHostTrack?.id ?? ''}
-                        onChange={(event) => changeManualHost(event.target.value)}
-                        disabled={isMashupRendering || analyzing}
+                <>
+                  <div className="block-library">
+                    <div className="block-section-head">
+                      <div>
+                        <p className="panel-step">01 / Section blocks</p>
+                        <h3 className="block-section-title">Whole regions from your tracks</h3>
+                        <p className="block-section-help">Click a block to add it to your mashup, or press ▶ to audition the intact original region.</p>
+                      </div>
+                      <span className="block-count">{sectionBlocks.length} blocks</span>
+                    </div>
+                    <div className="block-filter-row">
+                      <button
+                        type="button"
+                        className={`mini-pill ${blockLibraryFilter === 'all' ? 'active' : ''}`}
+                        onClick={() => setBlockLibraryFilter('all')}
                       >
-                        {readyTracks.map((track) => (
-                          <option key={track.id} value={track.id}>{track.name}</option>
-                        ))}
-                      </select>
-                      <small className="manual-select-meta">
-                        {manualHostTrack?.analysis ? `${Math.round(manualHostTrack.analysis.bpm)} BPM · ${manualHostTrack.analysis.key.camelot} · ${manualHostTrack.analysis.mood}` : 'Choose a ready track'}
-                      </small>
-                    </label>
-                    <label className="field">
-                      <span className="field-label">Guest vocal</span>
-                      <select
-                        className="vocal-select"
-                        value={manualGuestTrack?.id ?? ''}
-                        onChange={(event) => changeManualGuest(event.target.value)}
-                        disabled={isMashupRendering || analyzing}
-                      >
-                        {readyTracks.filter((track) => track.id !== manualHostTrack?.id).map((track) => (
-                          <option key={track.id} value={track.id}>{track.name}</option>
-                        ))}
-                      </select>
-                      <small className="manual-select-meta">
-                        {manualGuestTrack?.analysis ? `${Math.round(manualGuestTrack.analysis.bpm)} BPM · ${manualGuestTrack.analysis.key.camelot} · ${manualGuestTrack.analysis.mood}` : 'Choose a ready track'}
-                      </small>
-                    </label>
+                        All tracks
+                      </button>
+                      {selectedMashupTracks.map((track) => (
+                        <button
+                          key={track.id}
+                          type="button"
+                          className={`mini-pill ${blockLibraryFilter === track.id ? 'active' : ''}`}
+                          onClick={() => setBlockLibraryFilter(track.id)}
+                        >
+                          <span className="legend-dot" style={{ background: makeIdColor(track.id) }} />
+                          {track.name}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="block-grid">
+                      {filteredSectionBlocks.map((block) => {
+                        const previewKey = `${block.id}:${block.start}`;
+                        const auditioning = auditioningBlockId === previewKey;
+                        return (
+                          <div className="block-card" key={block.id} style={{ '--block-color': block.color } as React.CSSProperties}>
+                            <div className="block-card-top">
+                              <span className="block-label">{block.label}</span>
+                              <span className="block-meta">{formatTime(block.duration)}</span>
+                            </div>
+                            <strong className="block-track" title={block.trackName}>{block.trackName}</strong>
+                            <small className="block-detail">
+                              {formatTime(block.start)}–{formatTime(block.end)} · {Math.round(block.bpm)} BPM · {block.keyCamelot}
+                            </small>
+                            <div className="block-card-actions">
+                              <button type="button" className="btn-ghost block-add" onClick={() => handleAddBlock(block)}>+ Add to mashup</button>
+                              <button
+                                type="button"
+                                className={`block-audition ${auditioning ? 'active' : ''}`}
+                                onClick={() => handleAuditionBlock(block)}
+                                aria-label={`${auditioning ? 'Stop' : 'Preview'} ${block.label} of ${block.trackName}`}
+                              >
+                                {auditioning ? '■' : '▶'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
 
-                  {manualCompatibility && (
-                    <div className={`manual-compatibility ${manualCompatibility.harmonic ? 'compatible' : 'warning'}`} role="status">
-                      <strong>{manualCompatibility.harmonic ? 'Harmonic warning check passed' : 'Harmonic caution'}</strong>
-                      <span>
-                        {manualHostTrack?.analysis?.key.camelot} → {manualCompatibility.hostEffectiveCamelot}
-                        {' + '}
-                        {manualGuestTrack?.analysis?.key.camelot} → {manualCompatibility.guestEffectiveCamelot}
-                        {' · target '}
-                        {Math.round(manualCompatibility.targetBpm)} BPM
-                      </span>
-                      <small>
-                        {manualCompatibility.harmonic
-                          ? `Keys remain Camelot-compatible after pitch-fader sync; tempo distance is ${manualCompatibility.tempoDeltaPercent.toFixed(1)}%.`
-                          : `The selected phrases may clash harmonically after pitch-fader sync; try another guest or use shorter slots. Tempo distance is ${manualCompatibility.tempoDeltaPercent.toFixed(1)}%.`}
-                      </small>
+                  <div className="block-arrangement">
+                    <div className="block-section-head">
+                      <div>
+                        <p className="panel-step">02 / Your arrangement</p>
+                        <h3 className="block-section-title">Section timeline · real-time playback</h3>
+                        <p className="block-section-help">
+                          {validBlockSequence.length
+                            ? `${validBlockSequence.length} block${validBlockSequence.length === 1 ? '' : 's'} · ${formatTime(blockLayout.totalDuration)} · original audio, original keys.`
+                            : 'Add blocks above to start composing your mashup.'}
+                        </p>
+                      </div>
+                      <div className="mashup-select-actions">
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          onClick={() => {
+                            stopBlockPlayback();
+                            setBlockSequence([]);
+                            setBlockExportUrl(null);
+                          }}
+                          disabled={!validBlockSequence.length}
+                        >
+                          Clear timeline
+                        </button>
+                      </div>
                     </div>
-                  )}
 
-                  <div className="manual-editor-toolbar">
-                    <div className="field">
-                      <span className="field-label">Phrase size</span>
+                    <div className="block-crossfade-row">
+                      <span className="field-label">Block joins</span>
                       <div className="mini-pills">
-                        {MASHUP_SAMPLE_BEATS.map((beats) => (
+                        {CROSSFADE_OPTIONS.map((option) => (
                           <button
-                            key={beats}
+                            key={option.id}
                             type="button"
-                            className={`mini-pill ${manualMashupSettings.sampleBeats === beats ? 'active' : ''}`}
-                            onClick={() => setManualMashupSettings((previous) => ({ ...previous, sampleBeats: beats }))}
+                            className={`mini-pill ${crossfadeId === option.id ? 'active' : ''}`}
+                            title={option.desc}
+                            onClick={() => {
+                              stopBlockPlayback();
+                              setCrossfadeId(option.id);
+                            }}
                           >
-                            {beats} beats
+                            {option.label}
                           </button>
                         ))}
                       </div>
+                      <span className="block-crossfade-help">{CROSSFADE_OPTIONS.find((option) => option.id === crossfadeId)?.desc}</span>
                     </div>
-                    <div className="manual-slot-actions">
-                      <button type="button" className="btn-ghost" onClick={addManualSlot} disabled={manualMashupSettings.slots.length >= 12}>+ Add slot</button>
-                      <button type="button" className="btn-ghost" onClick={removeManualSlot} disabled={manualMashupSettings.slots.length <= 1}>Remove last</button>
-                      <button type="button" className="btn-ghost" onClick={resetManualSlots}>Reset</button>
-                    </div>
-                  </div>
 
-                  <div className="manual-slot-list">
-                    {manualMashupSettings.slots.map((slot, index) => (
-                      <div className="manual-slot" key={`manual-slot-${index}`}>
-                        <div className="manual-slot-head">
-                          <strong>Slot {index + 1}</strong>
-                          <span>{slot.hostSection} + {slot.guestSection}</span>
+                    {validBlockSequence.length > 0 && (
+                      <>
+                        <div
+                          className="block-timeline"
+                          role="presentation"
+                          onClick={(event) => {
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            const ratio = (event.clientX - rect.left) / Math.max(1, rect.width);
+                            handleSeekBlocks(Math.max(0, Math.min(1, ratio)) * blockLayout.totalDuration);
+                          }}
+                        >
+                          <div className="block-timeline-segments">
+                            {blockLayout.slots.map((slot, index) => {
+                              const left = blockLayout.totalDuration > 0
+                                ? slot.startAt / blockLayout.totalDuration * 100 : 0;
+                              const segEnd = index < blockLayout.slots.length - 1
+                                ? blockLayout.slots[index + 1].startAt
+                                : blockLayout.totalDuration;
+                              const pctWidth = blockLayout.totalDuration > 0
+                                ? ((segEnd - slot.startAt) / blockLayout.totalDuration) * 100 : 0;
+                              return (
+                                <div
+                                  key={slot.entry.instanceId}
+                                  className={`block-timeline-seg ${activeBlockIndex === index ? 'active' : ''}`}
+                                  style={{ left: `${left}%`, width: `${pctWidth}%`, background: slot.entry.block.color }}
+                                  title={`${index + 1}. ${slot.entry.block.label} · ${slot.entry.block.trackName} · ${formatTime(slot.startAt)}`}
+                                >
+                                  {pctWidth > 7 && <span>{slot.entry.block.label}</span>}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <div
+                            className="block-timeline-playhead"
+                            style={{ left: `${blockLayout.totalDuration > 0 ? Math.min(100, blockPlayhead / blockLayout.totalDuration * 100) : 0}%` }}
+                          />
                         </div>
-                        <div className="manual-slot-selects">
-                          <label className="field">
-                            <span className="field-label">Host phrase</span>
-                            <select
-                              className="vocal-select"
-                              value={slot.hostSection}
-                              onChange={(event) => updateManualSlot(index, { hostSection: event.target.value })}
-                            >
-                              {mashupSectionOptions(manualHostTrack, slot.hostSection).map((section) => (
-                                <option key={section} value={section}>{section}</option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="field">
-                            <span className="field-label">Guest vocal phrase</span>
-                            <select
-                              className="vocal-select"
-                              value={slot.guestSection}
-                              onChange={(event) => updateManualSlot(index, { guestSection: event.target.value })}
-                            >
-                              {mashupSectionOptions(manualGuestTrack, slot.guestSection).map((section) => (
-                                <option key={section} value={section}>{section}</option>
-                              ))}
-                            </select>
-                          </label>
-                        </div>
-                        <div className="manual-stem-toggles" aria-label={`Stems in slot ${index + 1}`}>
-                          {MANUAL_STEM_TOGGLES.map((toggle) => (
-                            <button
-                              key={toggle.key}
-                              type="button"
-                              className={`manual-stem-toggle ${slot[toggle.key] ? 'active' : ''}`}
-                              aria-pressed={slot[toggle.key]}
-                              onClick={() => updateManualSlot(index, { [toggle.key]: !slot[toggle.key] })}
-                            >
-                              <span aria-hidden="true">{slot[toggle.key] ? '✓' : '＋'}</span>
-                              {toggle.label}
-                            </button>
+
+                        <div className="sequence-list">
+                          {blockLayout.slots.map((slot, index) => (
+                            <div className={`sequence-row ${activeBlockIndex === index ? 'active' : ''}`} key={slot.entry.instanceId}>
+                              <span className="sequence-index">{index + 1}</span>
+                              <span className="legend-dot" style={{ background: slot.entry.block.color }} />
+                              <div className="sequence-info">
+                                <strong>{slot.entry.block.label} · {slot.entry.block.trackName}</strong>
+                                <small>
+                                  Source {formatTime(slot.entry.block.start)}–{formatTime(slot.entry.block.end)} · {formatTime(slot.entry.block.duration)} · plays at {formatTime(slot.startAt)}
+                                </small>
+                              </div>
+                              <div className="sequence-actions">
+                                <button type="button" className="btn-ghost seq-btn" onClick={() => handleMoveBlock(index, -1)} disabled={index === 0} aria-label="Move block earlier">↑</button>
+                                <button type="button" className="btn-ghost seq-btn" onClick={() => handleMoveBlock(index, 1)} disabled={index === validBlockSequence.length - 1} aria-label="Move block later">↓</button>
+                                <button type="button" className="btn-ghost seq-btn" onClick={() => handleRemoveBlock(slot.entry.instanceId)} aria-label="Remove block">✕</button>
+                              </div>
+                            </div>
                           ))}
                         </div>
-                      </div>
-                    ))}
-                  </div>
 
-                  <div className="manual-prep-row">
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => void handlePrepareManualSources()}
-                      disabled={isMashupRendering || analyzing || isConstrainedDevice || !manualHostTrack || !manualGuestTrack || manualHostTrack.id === manualGuestTrack.id}
-                    >
-                      {isMashupRendering ? 'Preparing locally…' : 'Prepare stems & labels'}
-                    </button>
-                    <span>
-                      {manualStemsReady
-                        ? 'HTDemucs stems ready · LinkSeg labels will appear in the slot menus.'
-                        : 'Optional: prepare local HTDemucs stems and LinkSeg labels before rendering.'}
-                    </span>
-                  </div>
-
-                  <div className="generate-box">
-                    <button
-                      type="button"
-                      className={`btn-generate ${isMashupRendering ? 'is-working' : ''}`}
-                      onClick={() => void handleGenerateManualMashup()}
-                      disabled={isMashupRendering || analyzing || isConstrainedDevice || !manualHostTrack || !manualGuestTrack || manualHostTrack.id === manualGuestTrack.id}
-                    >
-                      <span className="btn-generate-glow" />
-                      <span className="btn-generate-inner">
-                        {isMashupRendering ? (
-                          <>
-                            <span className="spinner" />
-                            {mashupMessage || 'Rendering manual preview…'} {Math.round(mashupProgress * 100)}%
-                          </>
-                        ) : (
-                          <>
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 15V9m4 9V6m4 12V3m4 15V9m4 6V6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
-                            Render manual preview
-                          </>
+                        {notableTransitions.length > 0 && (
+                          <div className="block-transitions" role="status">
+                            <strong>Harmonic &amp; tempo heads-up</strong>
+                            {notableTransitions.map((hint) => (
+                              <p key={hint.index}>Block {hint.index} → {hint.index + 1}: {hint.note}</p>
+                            ))}
+                          </div>
                         )}
-                      </span>
-                    </button>
-                    <p className="generate-note">
-                      {isConstrainedDevice
-                        ? 'Manual stem editing is disabled on this memory-constrained device; use the AI suggestion fallback.'
-                        : !manualHostTrack || !manualGuestTrack
-                          ? 'Choose two ready tracks to start the manual editor.'
-                          : manualStemsReady
-                            ? 'Stems are ready · render again after changing a slot to preview the synchronized arrangement.'
-                            : 'Rendering prepares the two selected stem sets locally, then previews this phrase arrangement.'}
-                    </p>
+
+                        <div className="player block-player">
+                          <button type="button" className="play-btn" onClick={() => void handleToggleBlockPlay()} aria-label={isBlockPlaying ? 'Pause' : 'Play'}>
+                            {isBlockPlaying ? (
+                              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="3.2" height="14" rx="1"/><rect x="14.8" y="5" width="3.2" height="14" rx="1"/></svg>
+                            ) : (
+                              <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5L7 5.5Z"/></svg>
+                            )}
+                          </button>
+                          <button type="button" className="btn-ghost" onClick={stopBlockPlayback} disabled={!isBlockPlaying && blockPlayhead === 0}>Stop</button>
+                          <div className="player-body">
+                            <div className="player-top">
+                              <span className="player-title">
+                                Section mashup · {activeBlockIndex >= 0
+                                  ? `${validBlockSequence[activeBlockIndex].block.label} — ${validBlockSequence[activeBlockIndex].block.trackName}`
+                                  : 'Ready to play'}
+                              </span>
+                              <span className="player-time">
+                                {formatTime(blockPlayhead)} <span className="player-time-dim">/ {formatTime(blockLayout.totalDuration)}</span>
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              className="range range-seek"
+                              min={0}
+                              max={blockLayout.totalDuration || 0}
+                              step={0.1}
+                              value={Math.min(blockPlayhead, blockLayout.totalDuration || 0)}
+                              onChange={(e) => handleSeekBlocks(Number(e.target.value))}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="block-export-row">
+                          <button
+                            type="button"
+                            className={`btn-secondary ${isExportingBlocks ? 'is-working' : ''}`}
+                            onClick={() => void handleExportBlocks()}
+                            disabled={isExportingBlocks}
+                          >
+                            {isExportingBlocks ? (
+                              <>
+                                <span className="spinner" />
+                                Exporting MP3… {Math.round(exportProgress * 100)}%
+                              </>
+                            ) : 'Export arrangement as MP3'}
+                          </button>
+                          {blockExportUrl && (
+                            <button type="button" className="btn-ghost" onClick={downloadBlockMashup}>Download MP3</button>
+                          )}
+                          <span>Live playback starts instantly from your original audio; export renders the exact same blocks offline.</span>
+                        </div>
+                      </>
+                    )}
                   </div>
-                </div>
+                </>
               )}
             </>
-          )}
-
-          {mashupPlan && mashupUrl && (
-            <div className="result-body mashup-result">
-              <div className="mashup-result-head">
-                <div>
-                  <h3 className="panel-title">Mashup · Version {activeMashup?.number}</h3>
-                  <p className="panel-sub">{mashupPlan.mode === 'manual' ? 'Manual stem arrangement' : mashupPlan.mode === 'stem-aware' ? 'Stem-aware AI arrangement' : 'Full-mix fallback'} · {mashupPlan.blockCount} × {mashupPlan.sampleBeats}-beat phrase blocks · {mashupPlan.targetBpm} BPM · {formatTime(mashupPlan.totalDuration)} · max {mashupPlan.maxSimultaneous} simultaneous layers</p>
-                </div>
-                <button className="btn-secondary" type="button" onClick={downloadMashup}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
-                  Download MP3
-                </button>
-              </div>
-              {mashupOutputs.length > 0 && (
-                <div className="version-picker" aria-label="Saved mashup versions">
-                  <span className="version-picker-label">Versions</span>
-                  {mashupOutputs.map((output) => (
-                    <button
-                      key={output.id}
-                      type="button"
-                      className={`version-pill ${activeMashupId === output.id ? 'active' : ''}`}
-                      onClick={() => selectMashupOutput(output)}
-                      aria-pressed={activeMashupId === output.id}
-                    >
-                      Version {output.number} <span>{formatTime(output.duration)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {mashupPlan.excludedTrackIds.length > 0 && (
-                <p className="sync-note" role="status">
-                  {mashupPlan.excludedTrackIds.length} selected track(s) left out to stay within the 12-track browser budget.
-                </p>
-              )}
-              <SetMap
-                plan={mashupPlan}
-                playhead={mashupPlayhead}
-                eyebrow="Mashup map · EQ-carved phrase blocks"
-                title="Your mashup, mapped out"
-                deckLabel="layers"
-              />
-              <div className="mashup-notes">
-                {mashupPlan.harmonyNotes.map((note, i) => <p key={i}>{note}</p>)}
-              </div>
-              <div className="timeline">
-                <div className="timeline-caption">
-                  <span>Layer lanes · one bass owner per block</span>
-                  <span className="timeline-eq-key"><b>Equal-power</b> downbeat crossfades · <b>EQ carving</b> · <b>bar-locked</b></span>
-                </div>
-                <LayerTimeline
-                  tracks={readyTracks}
-                  layers={mashupPlan.layers}
-                  totalDuration={mashupPlan.totalDuration}
-                  playhead={mashupPlayhead}
-                />
-              </div>
-              <div className="player">
-                <button type="button" className="play-btn" onClick={() => void toggleMashupPlay()} aria-label={mashupIsPlaying ? 'Pause' : 'Play'}>
-                  {mashupIsPlaying ? (
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="3.2" height="14" rx="1"/><rect x="14.8" y="5" width="3.2" height="14" rx="1"/></svg>
-                  ) : (
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5L7 5.5Z"/></svg>
-                  )}
-                </button>
-                <div className="player-body">
-                  <div className="player-top">
-                    <span className="player-title">MixBuddy · Mashup Version {activeMashup?.number}</span>
-                    <span className="player-time">{formatTime(mashupPlayhead)} <span className="player-time-dim">/ {formatTime(mashupDuration || mashupPlan.totalDuration)}</span></span>
-                  </div>
-                  <input
-                    type="range"
-                    className="range range-seek"
-                    min={0}
-                    max={mashupDuration || mashupPlan.totalDuration || 0}
-                    step={0.1}
-                    value={Math.min(mashupPlayhead, mashupDuration || mashupPlan.totalDuration || 0)}
-                    onChange={onMashupSeek}
-                  />
-                </div>
-                <audio
-                  key={activeMashup?.id}
-                  ref={mashupAudioRef}
-                  src={mashupUrl}
-                  onTimeUpdate={onMashupTimeUpdate}
-                  onLoadedMetadata={onMashupTimeUpdate}
-                  onEnded={() => setMashupIsPlaying(false)}
-                  onPause={() => setMashupIsPlaying(false)}
-                  onPlay={() => setMashupIsPlaying(true)}
-                />
-              </div>
-              <p className="vocal-caveat">
-                {mashupPlan.mode === 'manual'
-                  ? 'Manual local stem arrangement: each slot uses the selected LinkSeg-labeled host and guest phrases, with independent drums, bass, other and vocal toggles. Re-render after edits to preview; HTDemucs never uploads audio.'
-                  : mashupPlan.mode === 'stem-aware'
-                    ? 'Stem-aware local AI arrangement: one host instrumental, one guest vocal and separate drums/bass/other stems. LinkSeg labels sections; HTDemucs never uploads audio.'
-                  : 'Mashups are built entirely in your browser from your imported audio. Original keys are preserved via subtle pitch-fader sync (±8%) with no time-stretch; mobile uses the lightweight full-mix fallback.'}
-              </p>
-            </div>
           )}
         </section>
       </main>

@@ -49,8 +49,9 @@ async function getLinkSeg(onProgress: Progress): Promise<LinkSeg> {
 export async function analyzeTrackStructure(
   track: Track,
   onProgress: Progress = () => undefined,
+  force = false,
 ): Promise<TrackSection[]> {
-  if (track.sections?.length) return track.sections;
+  if (!force && track.sections?.length) return track.sections;
   if (!track.buffer || !track.analysis) return [];
   const beats = track.analysis.beatMap.beatTimes.filter((beat) => beat >= 0 && beat < track.buffer!.duration);
   if (beats.length < 4) return [];
@@ -75,18 +76,19 @@ export async function analyzeTrackStructure(
 export async function analyzeTrackStructures(
   tracks: Track[],
   onProgress: Progress = () => undefined,
+  force = false,
 ): Promise<Track[]> {
   const result: Track[] = [];
   for (let i = 0; i < tracks.length; i++) {
     const track = tracks[i];
-    if (track.sections?.length) {
+    if (!force && track.sections?.length) {
       result.push(track);
       continue;
     }
     const base = 0.05 + (i / Math.max(1, tracks.length)) * 0.25;
     const sections = await analyzeTrackStructure(track, (progress, message) => {
       onProgress(base + progress * 0.25 / Math.max(1, tracks.length), message);
-    });
+    }, force);
     result.push(sections.length ? { ...track, sections } : track);
   }
   return result;

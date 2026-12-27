@@ -15,28 +15,27 @@ Everything runs **locally in your browser**: no uploads, no servers, no accounts
 - **Alternate versions** — generate multiple arrangements with the same settings, switch between saved versions, and download the selected version. Versions vary track order and phrase-aligned entry points.
 - **Beat-locked phrase looping** — if the requested duration exceeds the available source material, MixBuddy reuses aligned musical phrases with AudioBufferSource loop points to meet the target without time-stretching.
 - **Harmonic suggestions** — recommends the largest compatible key group using same-key, relative major/minor, and adjacent Camelot relationships; optionally mix only that group.
-- **AI-assisted mashup studio** — select imported tracks, choose 16 / 32 / 64 / 128-beat phrase blocks and a mashup approach (`Harmonic`, `Energy arc`, `Vocal-forward`, `Peak time`). On desktop, local HTDemucs separates a directional host instrumental and guest vocal, while LinkSeg labels intro / verse / chorus / bridge sections and guides phrase selection. The result uses one host, one guest and separate drums / bass / other stems instead of stacking full mixes. The **Manual stem editor** exposes host/guest section slots, per-slot stem toggles, synchronized preview and local harmonic/tempo warnings, while AI suggestion mode remains available as a starting template. Original keys are preserved (no time-stretch), versions are saved, and the result is previewable and downloadable as MP3. Phones use a lightweight full-mix fallback.
+- **Section-block mashup composer** — LinkSeg labels whole intro / verse / chorus / bridge / outro regions locally and hands each intact region to you as a block. Audition a block, add blocks to your timeline, reorder or clear them, choose hard cuts or short equal-power fades, and play your custom mashup in real time straight from the original audio. No stem separation, no slicing, no pitch fader and no time-stretch; keys and samples stay untouched. Camelot key and BPM hints flag abrupt joins, and you can export the exact arrangement as MP3.
 - **Local AI vocal removal** — HTDemucs v4 separates a selected imported track or finished mix in a background worker and exports either an instrumental or an acapella (vocals only) as WAV. The model is loaded on demand and cached on-device; audio is never uploaded.
 - **Real DJ techniques** — equal-power crossfades, smooth EQ bass swap (low-end handover on the beat grid), filter opening on intros, filter close on outros, all scheduled on an `OfflineAudioContext`.
 - **Consistent mastering** — loudness is matched using the actual selected section or loop phrase, every deck feeds the same neutral master high-pass and compression, and the final mix is peak-normalised to -1 dBFS. Per-deck EQ automation is limited to transition / intro / outro cues; normal deck playback uses the same passband.
 - **Visual set map & lane timeline** — energy curve with mix-event markers, deck count badges, and a per-track lane view.
 - **Live playback & MP3 export** — preview and download your finished 256 kbps MP3 mix.
 
-## Mashup techniques used
+## How the section-block composer works
 
-The mashup engine applies standard DJ/producer mashup practices on the existing beat grid:
+Instead of splitting songs into stems or slicing phrases, the mashup studio keeps whole musical regions intact:
 
-1. **Stem-aware host/guest roles** — the host is selected for a stable low-end foundation and the guest for a strong vocal/melodic role; the directional pairing is harmonic- and tempo-aware rather than treating two songs as interchangeable.
-2. **AI section labels + phrase scoring** — LinkSeg's local section model identifies verse / chorus / bridge / intro / outro regions, then candidate bar-aligned phrases are scored using labels, energy/low/high envelopes, coarse phrase chroma, drop position and tension-to-release onset.
-3. **Pitch-fader tempo lock** — a shared target BPM is chosen from the selected tracks; decks use subtle `playbackRate` adjustments (≤ ±8%) with no key transposition and no time-stretch.
-4. **Stem-aware frequency separation / one bass owner** — each block uses one host bass, host drums/other and one guest vocal, with conservative EQ bands and no competing full-song vocals or basslines.
-5. **Phrase-block arrangement** — intro filter open, build, synchronized-climax blocks, breakdown strip-back, final drop with harmonic bass handover, and outro filter close, all on the bar grid with equal-power downbeat crossfades and section EQ ramps.
-6. **Loudness matching & mastering** — each layer is gain-matched to the selected phrase and the summed output goes through master high-pass, gentle glue compression and peak normalisation.
-7. **Manual/hybrid workflow** — users can replace automatic phrase selection with explicit host/guest section slots and independent stem toggles. The editor warns about effective Camelot compatibility after pitch-fader sync, then renders a synchronized local preview.
+1. **Local section analysis** — LinkSeg labels intro / verse / chorus / bridge / instrumental / outro regions for your selected tracks, entirely on your device.
+2. **Whole-region blocks** — every detected region becomes a playable block with its original start/end times, BPM, Camelot key and label. Blocks play the exact source samples: no stem separation, no re-synthesis, no pitch fader and no time-stretch.
+3. **Arrange by ear** — audition individual blocks, append them to the timeline in any order, move them up/down, repeat them, or clear and start over.
+4. **Real-time playback** — a Web Audio sequencer schedules the original `AudioBuffer` regions as you play, with instant start, pause, seek and a live playhead. Optional hard cuts or 0.25 / 0.6 s equal-power crossfades join adjacent blocks.
+5. **Harmonic & tempo heads-up** — adjacent blocks with incompatible Camelot keys or a tempo jump greater than 8% are flagged so you can pick a smoother transition.
+6. **Optional MP3 export** — when you want a file, the exact arrangement is rendered offline through the same block layout and envelopes and encoded at 256 kbps.
 
 ## Tech stack
 
-React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`), `music-tempo` for tempo and beat tracking, ONNX Runtime Web + HTDemucs and LinkSeg for local AI analysis, and `@breezystack/lamejs` for MP3 mastering. No time-stretch (WSOLA) is used; beat matching uses phase-refined grids and subtle playbackRate corrections.
+React 19 + TypeScript + Vite, Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`), `music-tempo` for tempo and beat tracking, ONNX Runtime Web + LinkSeg for local section labeling, HTDemucs for the separate vocal-removal tool, and `@breezystack/lamejs` for MP3 encoding. No time-stretch (WSOLA) is used; beat matching in the DJ mix uses phase-refined grids and subtle playbackRate corrections, while the mashup composer plays original audio unchanged.
 
 ### Vocal-removal model and attribution
 
@@ -48,7 +47,7 @@ The upstream [Demucs project](https://github.com/facebookresearch/demucs) and [d
 
 ### Mashup section model
 
-The mashup studio vendors the MIT-licensed browser port of [LinkSeg-web](https://github.com/elicwhite/LinkSeg-web) and downloads its approximately 1.5 MB ONNX weights on demand, cached locally in OPFS. The LinkSeg weights are licensed **CC-BY 4.0** and require attribution: M. Buisson, B. McFee, and S. Essid, *Using Pairwise Link Prediction and Graph Attention Networks for Music Structure Analysis*, ISMIR 2024 ([project](https://github.com/morgan76/LinkSeg), [license](https://creativecommons.org/licenses/by/4.0/)). LinkSeg is a section-labeling/ranking aid, not a generative music model; all imported audio remains local.
+The mashup composer vendors the MIT-licensed browser port of [LinkSeg-web](https://github.com/elicwhite/LinkSeg-web) and downloads its approximately 1.5 MB ONNX weights on demand, cached locally in OPFS. The LinkSeg weights are licensed **CC-BY 4.0** and require attribution: M. Buisson, B. McFee, and S. Essid, *Using Pairwise Link Prediction and Graph Attention Networks for Music Structure Analysis*, ISMIR 2024 ([project](https://github.com/morgan76/LinkSeg), [license](https://creativecommons.org/licenses/by/4.0/)). LinkSeg is a section-labeling model, not a generative remix model; the composer plays the labeled whole regions unchanged, and all imported audio remains local.
 
 ## Run locally
 
