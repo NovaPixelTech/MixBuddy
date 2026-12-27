@@ -1,6 +1,6 @@
 import type { MixEvent, Track, TrackSection } from '../types';
 import { audioBufferToMp3, clamp, loudnessGain, makeSeamlessLoopBuffer, scheduleEqualPower } from './audio';
-import { areKeysCompatible } from './key';
+import { areKeysCompatible, camelotFor } from './key';
 
 export type MashupSampleBeats = 16 | 32 | 64 | 128;
 export type MashupStyle = 'harmonic' | 'energy' | 'vocal-forward' | 'peak';
@@ -8,6 +8,34 @@ export type MashupSettings = {
   sampleBeats: MashupSampleBeats;
   style: MashupStyle;
 };
+
+export type MashupEditorMode = 'suggested' | 'manual';
+export type MashupManualSlot = {
+  hostSection: string;
+  guestSection: string;
+  other: boolean;
+  drums: boolean;
+  bass: boolean;
+  vocals: boolean;
+};
+
+export type MashupManualSettings = {
+  hostTrackId: string;
+  guestTrackId: string;
+  sampleBeats: MashupSampleBeats;
+  slots: MashupManualSlot[];
+};
+
+export function makeDefaultManualSlots(count = 6): MashupManualSlot[] {
+  return Array.from({ length: count }, (_, index) => ({
+    hostSection: index === 0 ? 'intro' : index === count - 1 ? 'outro' : index % 3 === 0 ? 'verse' : 'chorus',
+    guestSection: index < 1 ? 'verse' : index === count - 2 ? 'bridge' : 'chorus',
+    other: true,
+    drums: index > 0,
+    bass: index > 1,
+    vocals: index > 0,
+  }));
+}
 
 export type MashupBand = 'full' | 'body' | 'bass' | 'mid' | 'high';
 export type MashupRole = 'foundation' | 'hook' | 'texture' | 'accent';
@@ -58,7 +86,7 @@ export type MashupPlan = {
   selectedTrackIds: string[];
   blockCount: number;
   variation: number;
-  mode: 'full-mix' | 'stem-aware';
+  mode: 'full-mix' | 'stem-aware' | 'manual';
 };
 
 const BAND_FILTERS: Record<MashupBand, { hp: number; lp: number }> = {
@@ -226,6 +254,37 @@ function chooseTargetBpm(cast: Track[]): number {
 
 function rateFor(track: Track, targetBpm: number): number {
   return clamp(targetBpm / track.analysis!.bpm, 0.92, 1.08);
+}
+
+function keyAfterPitchFader(track: Track, targetBpm: number) {
+  const key = track.analysis!.key;
+  const semitones = Math.round(12 * Math.log2(rateFor(track, targetBpm)));
+  const root = ((key.root + semitones) % 12 + 12) % 12;
+  return { ...key, root, camelot: camelotFor(root, key.mode) };
+}
+
+function harmonicFitAfterPitchFader(left: Track, right: Track, targetBpm: number): boolean {
+  return areKeysCompatible(keyAfterPitchFader(left, targetBpm), keyAfterPitchFader(right, targetBpm));
+}
+
+export type MashupPairCompatibility = {
+  targetBpm: number;
+  tempoDeltaPercent: number;
+  harmonic: boolean;
+  hostEffectiveCamelot: string;
+  guestEffectiveCamelot: string;
+};
+
+/** Lightweight, local compatibility advice for the manual editor. */
+export function inspectMashupPair(host: Track, guest: Track): MashupPairCompatibility {
+  const targetBpm = chooseTargetBpm([host, guest]);
+  return {
+    targetBpm,
+    tempoDeltaPercent: Math.abs(host.analysis!.bpm / guest.analysis!.bpm - 1) * 100,
+    harmonic: harmonicFitAfterPitchFader(host, guest, targetBpm),
+    hostEffectiveCamelot: keyAfterPitchFader(host, targetBpm).camelot,
+    guestEffectiveCamelot: keyAfterPitchFader(guest, targetBpm).camelot,
+  };
 }
 
 function loopEndFor(track: Track, inAt: number): number {
@@ -520,6 +579,7 @@ function pickSectionPhrase(
   labels: string[],
   role: MashupRole,
   variation: number,
+  anchor?: { track: Track; start: number; targetBpm?: number },
 ): PhraseChoice {
   const a = track.analysis!;
   const period = 60 / a.bpm;
@@ -545,6 +605,7 @@ function pickSectionPhrase(
       if (wanted.has(section.label.toLowerCase())) score += 0.9;
       if (section.label.toLowerCase() === 'chorus') score += role === 'hook' ? 0.45 : 0.2;
       if (section.label.toLowerCase() === 'intro' || section.label.toLowerCase() === 'outro') score -= 0.25;
+      if (anchor) score += phraseHarmonyScore(anchor.track, anchor.start, track, start, phrase, anchor.targetBpm) * 0.9;
       score += 0.01 * Math.sin((start / Math.max(1, bar)) * (variation + 1.7));
       candidates.push({
         start,
@@ -561,6 +622,56 @@ function pickSectionPhrase(
   const top = candidates[0].score;
   const nearBest = candidates.filter((candidate) => candidate.score >= top - 0.12);
   return nearBest[variation % nearBest.length];
+}
+
+function phraseChroma(track: Track, start: number, duration: number): number[] {
+  const curve = track.analysis?.chromaCurve;
+  const key = track.analysis?.key;
+  if (!curve?.length || !track.analysis || track.analysis.duration <= 0) {
+    const fallback = Array(12).fill(0);
+    if (key) fallback[key.root] = 1;
+    return fallback;
+  }
+  const from = clamp(Math.floor((start / track.analysis.duration) * curve.length), 0, curve.length - 1);
+  const to = clamp(
+    Math.max(from + 1, Math.ceil(((start + duration) / track.analysis.duration) * curve.length)),
+    from + 1,
+    curve.length,
+  );
+  const result = Array(12).fill(0);
+  for (let i = from; i < to; i++) {
+    const row = curve[i] ?? [];
+    for (let pc = 0; pc < 12; pc++) result[pc] += row[pc] ?? 0;
+  }
+  const total = result.reduce((sum, value) => sum + value, 0);
+  return total > 1e-8 ? result.map((value) => value / total) : result;
+}
+
+/** Approximate phrase-level harmonic compatibility from the stored chroma envelope. */
+function phraseHarmonyScore(
+  leftTrack: Track,
+  leftStart: number,
+  rightTrack: Track,
+  rightStart: number,
+  duration: number,
+  targetBpm?: number,
+): number {
+  const left = phraseChroma(leftTrack, leftStart, duration);
+  const right = phraseChroma(rightTrack, rightStart, duration);
+  let dot = 0;
+  let leftNorm = 0;
+  let rightNorm = 0;
+  for (let i = 0; i < 12; i++) {
+    dot += left[i] * right[i];
+    leftNorm += left[i] * left[i];
+    rightNorm += right[i] * right[i];
+  }
+  const cosine = dot / Math.sqrt(leftNorm * rightNorm + 1e-8);
+  const keyCompatible = targetBpm
+    ? harmonicFitAfterPitchFader(leftTrack, rightTrack, targetBpm)
+    : areKeysCompatible(leftTrack.analysis!.key, rightTrack.analysis!.key);
+  const keyBonus = keyCompatible ? 0.18 : -0.18;
+  return clamp(cosine + keyBonus, 0, 1);
 }
 
 /**
@@ -581,7 +692,8 @@ export function chooseMashupStemPair(
       const hostAnalysis = host.analysis!;
       const guestAnalysis = guest.analysis!;
       const tempoDistance = Math.abs(hostAnalysis.bpm / guestAnalysis.bpm - 1);
-      const harmonic = areKeysCompatible(hostAnalysis.key, guestAnalysis.key) ? 2.2 : -1.6;
+      const roughTargetBpm = (hostAnalysis.bpm + guestAnalysis.bpm) * 0.5;
+      const harmonic = harmonicFitAfterPitchFader(host, guest, roughTargetBpm) ? 2.2 : -2.2;
       const tempo = tempoDistance <= 0.08 ? 1.2 - tempoDistance * 4 : -tempoDistance * 5;
       const hostRole = hostAnalysis.bands.low * 1.35 + hostAnalysis.energy * 0.45;
       const guestRole = guestAnalysis.brightness * 0.75 + guestAnalysis.bands.high * 0.75 + guestAnalysis.energy * 0.3;
@@ -696,43 +808,59 @@ function buildStemAwareMashupPlan(
     stem: MashupStem,
     startAt: number,
     endAt: number,
-    labels: string[],
+    inAt: number,
     band: MashupBand,
     gain: number,
-    salt: number,
-  ) => addLayer(host, 'foundation', stem, startAt, endAt, phrase(host, labels, 'foundation', salt), band, gain);
+  ) => addLayer(host, 'foundation', stem, startAt, endAt, inAt, band, gain);
   const addGuestVocal = (
     startAt: number,
     endAt: number,
-    labels: string[],
+    inAt: number,
     gain: number,
-    salt: number,
-  ) => addLayer(guest, 'hook', 'vocals', startAt, endAt, phrase(guest, labels, 'hook', salt), 'full', gain);
+  ) => addLayer(guest, 'hook', 'vocals', startAt, endAt, inAt, 'full', gain);
 
-  addHostStem('other', 0, introEnd, ['intro', 'instrumental', 'verse'], 'body', 0.86, 0);
-  addHostStem('other', introEnd, buildEnd, ['verse', 'instrumental'], 'body', 0.9, 1);
-  addHostStem('drums', introEnd + roundBars(phraseDur * 0.25), buildEnd, ['verse', 'instrumental'], 'body', 0.72, 2);
-  addGuestVocal(buildEnd - roundBars(phraseDur * 0.25), buildEnd, ['verse', 'bridge'], 0.66, 3);
+  const introHost = phrase(host, ['intro', 'instrumental', 'verse'], 'foundation', 0);
+  const buildHost = phrase(host, ['verse', 'instrumental'], 'foundation', 1);
+  const buildGuest = pickSectionPhrase(guest, settings.sampleBeats, ['verse', 'bridge'], 'hook', normVariation + 3, { track: host, start: buildHost, targetBpm });
+  addHostStem('other', 0, introEnd, introHost, 'body', 0.86);
+  addHostStem('other', introEnd, buildEnd, buildHost, 'body', 0.9);
+  addHostStem('drums', introEnd + roundBars(phraseDur * 0.25), buildEnd, buildHost, 'body', 0.72);
+  addGuestVocal(buildEnd - roundBars(phraseDur * 0.25), buildEnd, buildGuest.start, 0.66);
 
   blocks.forEach((block, index) => {
     const labels = index === blockCount - 1 || index % 2 === 0
       ? ['chorus', 'verse', 'instrumental']
       : ['verse', 'bridge', 'chorus'];
     const salt = index * 4 + 4;
-    addHostStem('other', block.startAt, block.endAt, labels, 'body', 0.88, salt);
-    addHostStem('drums', block.startAt, block.endAt, labels, 'body', 0.76, salt + 1);
-    addHostStem('bass', block.startAt, block.endAt, labels, 'bass', 0.86, salt + 2);
-    addGuestVocal(block.startAt, block.endAt, index === blockCount - 1 ? ['chorus', 'verse'] : labels, 0.92, salt + 3);
+    const hostPhrase = phrase(host, labels, 'foundation', salt);
+    const guestLabels = index === blockCount - 1 ? ['chorus', 'verse'] : labels;
+    const guestPhrase = pickSectionPhrase(
+      guest,
+      settings.sampleBeats,
+      guestLabels,
+      'hook',
+      normVariation + salt + 3,
+      { track: host, start: hostPhrase, targetBpm },
+    );
+    addHostStem('other', block.startAt, block.endAt, hostPhrase, 'body', 0.88);
+    addHostStem('drums', block.startAt, block.endAt, hostPhrase, 'body', 0.76);
+    addHostStem('bass', block.startAt, block.endAt, hostPhrase, 'bass', 0.86);
+    addGuestVocal(block.startAt, block.endAt, guestPhrase.start, 0.92);
   });
 
-  addHostStem('other', breakdownStart, breakdownEnd, ['bridge', 'verse', 'instrumental'], 'body', 0.72, 40);
-  addGuestVocal(breakdownStart, breakdownEnd, ['bridge', 'verse'], 0.88, 41);
-  addHostStem('other', breakdownEnd, finalEnd, ['chorus', 'instrumental', 'verse'], 'body', 0.9, 42);
-  addHostStem('drums', breakdownEnd, finalEnd, ['chorus', 'instrumental'], 'body', 0.78, 43);
-  addHostStem('bass', breakdownEnd, finalEnd, ['chorus', 'instrumental'], 'bass', 0.9, 44);
-  addGuestVocal(breakdownEnd, finalEnd, ['chorus', 'verse'], 0.96, 45);
-  addHostStem('other', finalEnd, total, ['outro', 'instrumental', 'verse'], 'body', 0.76, 46);
-  addHostStem('drums', finalEnd, total, ['outro', 'instrumental'], 'body', 0.56, 47);
+  const breakdownHost = phrase(host, ['bridge', 'verse', 'instrumental'], 'foundation', 40);
+  const breakdownGuest = pickSectionPhrase(guest, settings.sampleBeats, ['bridge', 'verse'], 'hook', normVariation + 41, { track: host, start: breakdownHost, targetBpm });
+  const finalHost = phrase(host, ['chorus', 'instrumental', 'verse'], 'foundation', 42);
+  const finalGuest = pickSectionPhrase(guest, settings.sampleBeats, ['chorus', 'verse'], 'hook', normVariation + 45, { track: host, start: finalHost, targetBpm });
+  const outroHost = phrase(host, ['outro', 'instrumental', 'verse'], 'foundation', 46);
+  addHostStem('other', breakdownStart, breakdownEnd, breakdownHost, 'body', 0.72);
+  addGuestVocal(breakdownStart, breakdownEnd, breakdownGuest.start, 0.88);
+  addHostStem('other', breakdownEnd, finalEnd, finalHost, 'body', 0.9);
+  addHostStem('drums', breakdownEnd, finalEnd, finalHost, 'body', 0.78);
+  addHostStem('bass', breakdownEnd, finalEnd, finalHost, 'bass', 0.9);
+  addGuestVocal(breakdownEnd, finalEnd, finalGuest.start, 0.96);
+  addHostStem('other', finalEnd, total, outroHost, 'body', 0.76);
+  addHostStem('drums', finalEnd, total, outroHost, 'body', 0.56);
 
   const activeAt = (time: number) => layers.filter((layer) => time >= layer.startAt && time < layer.endAt);
   const events: MixEvent[] = [];
@@ -764,8 +892,8 @@ function buildStemAwareMashupPlan(
     Math.abs(track.analysis!.bpm * rateFor(track, targetBpm) - targetBpm) / targetBpm * 100));
   const harmonyNotes = [
     `AI stem arrangement: ${guest.name} vocals over ${host.name} instrumental · LinkSeg section labels guide verse/chorus choices.`,
-    `Harmonic map: ${host.name} ${host.analysis!.key.camelot} + ${guest.name} ${guest.analysis!.key.camelot}${areKeysCompatible(host.analysis!.key, guest.analysis!.key) ? ' · compatible' : ' · non-compatible pair rejected where possible'}.`,
-    `Beat-locked ${targetBpm} BPM · ±${syncError.toFixed(1)}% pitch-fader sync · original keys, no time-stretch.`,
+    `Harmonic map: ${host.name} ${host.analysis!.key.camelot} → ${keyAfterPitchFader(host, targetBpm).camelot} + ${guest.name} ${guest.analysis!.key.camelot} → ${keyAfterPitchFader(guest, targetBpm).camelot}${harmonicFitAfterPitchFader(host, guest, targetBpm) ? ' · compatible after pitch-fader sync' : ' · caution: pitch-fader shifts create a harmonic clash'}.`,
+    `Beat-locked ${targetBpm} BPM · ±${syncError.toFixed(1)}% pitch-fader sync · no time-stretch; effective keys are checked after tempo sync.`,
     `${blockCount} × ${settings.sampleBeats}-beat chorus/verse phrases · one host bass owner · separate vocal/drums/bass/other stems.`,
   ];
   const excludedTrackIds = ready
@@ -803,6 +931,145 @@ function buildStemAwareMashupPlan(
     blockCount,
     variation: normVariation,
     mode: 'stem-aware',
+  };
+}
+
+export function buildManualMashupPlan(
+  tracks: Track[],
+  selectedIds: string[],
+  settings: MashupManualSettings,
+): MashupPlan {
+  const ready = tracks.filter((track) => track.analysis && track.buffer);
+  const host = ready.find((track) => track.id === settings.hostTrackId);
+  const guest = ready.find((track) => track.id === settings.guestTrackId);
+  if (!host?.stems || !guest?.stems || host.id === guest.id) {
+    return buildFullMashupPlan(tracks, selectedIds, {
+      sampleBeats: settings.sampleBeats,
+      style: 'harmonic',
+    }, 0);
+  }
+
+  const targetBpm = chooseTargetBpm([host, guest]);
+  const beat = 60 / targetBpm;
+  const bar = 4 * beat;
+  const roundBars = (seconds: number) => Math.max(1, Math.round(seconds / bar)) * bar;
+  const phraseDur = roundBars(settings.sampleBeats * beat);
+  const slots = settings.slots.length ? settings.slots : makeDefaultManualSlots();
+  const total = slots.length * phraseDur;
+  const sections: MashupSection[] = slots.map((slot, index) => ({
+    label: `Slot ${index + 1} · ${slot.hostSection} + ${slot.guestSection}`,
+    startAt: index * phraseDur,
+    endAt: (index + 1) * phraseDur,
+    intensity: slot.bass && slot.drums ? 0.95 : slot.vocals ? 0.68 : 0.42,
+  }));
+  const layers: MashupLayer[] = [];
+  let layerIndex = 0;
+  const addLayer = (
+    track: Track,
+    role: MashupRole,
+    stem: MashupStem,
+    startAt: number,
+    endAt: number,
+    inAt: number,
+    band: MashupBand,
+    gainScale: number,
+  ) => {
+    const a = track.analysis!;
+    const rate = rateFor(track, targetBpm);
+    const safeIn = clamp(inAt, a.beatMap.phase, Math.max(a.beatMap.phase, a.duration - 0.25));
+    const sourceNeeded = Math.max(0, (endAt - startAt) * rate);
+    const sourceAvailable = Math.max(0, a.duration - safeIn);
+    const looped = sourceNeeded > sourceAvailable + 0.02;
+    const loopEnd = looped ? loopEndFor(track, safeIn) : undefined;
+    const trim = stem === 'vocals' ? 0.94 : stem === 'bass' ? 0.92 : stem === 'drums' ? 0.82 : 0.86;
+    const fade = Math.min(beat * 0.65, (endAt - startAt) * 0.2);
+    layers.push({
+      id: `manual-${track.id}-${stem}-${layerIndex++}`,
+      trackId: track.id,
+      role,
+      startAt: Math.round(startAt * 1000) / 1000,
+      endAt: Math.round(endAt * 1000) / 1000,
+      inAt: Math.round(safeIn * 1000) / 1000,
+      rate: Math.round(rate * 1000000) / 1000000,
+      gain: Math.round(trim * gainScale * 1000) / 1000,
+      band,
+      stem,
+      eqChanges: [],
+      fadeIn: Math.round(fade * 1000) / 1000,
+      fadeOut: Math.round(fade * 1000) / 1000,
+      looped,
+      loopEnd: loopEnd === undefined ? undefined : Math.round(loopEnd * 1000) / 1000,
+    });
+  };
+
+  slots.forEach((slot, index) => {
+    const startAt = index * phraseDur;
+    const endAt = startAt + phraseDur;
+    const hostPhrase = pickSectionPhrase(host, settings.sampleBeats, [slot.hostSection], 'foundation', index);
+    const guestPhrase = pickSectionPhrase(
+      guest,
+      settings.sampleBeats,
+      [slot.guestSection],
+      'hook',
+      index + 11,
+      { track: host, start: hostPhrase.start, targetBpm },
+    );
+    if (slot.other) addLayer(host, 'foundation', 'other', startAt, endAt, hostPhrase.start, 'body', 0.88);
+    if (slot.drums) addLayer(host, 'foundation', 'drums', startAt, endAt, hostPhrase.start, 'body', 0.76);
+    if (slot.bass) addLayer(host, 'foundation', 'bass', startAt, endAt, hostPhrase.start, 'bass', 0.86);
+    if (slot.vocals) addLayer(guest, 'hook', 'vocals', startAt, endAt, guestPhrase.start, 'full', 0.92);
+  });
+
+  const activeAt = (time: number) => layers.filter((layer) => time >= layer.startAt && time < layer.endAt);
+  const events: MixEvent[] = sections.map((section, index) => ({
+    kind: index === 0 ? 'intro' : 'peak',
+    at: section.startAt,
+    label: section.label,
+    detail: 'Manual stem slot · same host source phrase feeds every selected host stem',
+    trackIds: [...new Set(activeAt(section.startAt + 0.05).map((layer) => layer.trackId))],
+    activeCount: Math.max(1, activeAt(section.startAt + 0.05).length),
+    section: index,
+  }));
+  const syncError = Math.max(...[host, guest].map((track) =>
+    Math.abs(track.analysis!.bpm * rateFor(track, targetBpm) - targetBpm) / targetBpm * 100));
+  const harmonicCompatible = harmonicFitAfterPitchFader(host, guest, targetBpm);
+  const harmonyNotes = [
+    `Manual stem arrangement: ${host.name} host + ${guest.name} guest vocal · LinkSeg labels are used only as navigable section names.`,
+    `Every selected host stem in a slot uses the same source phrase, keeping drums, bass and instruments phase-coherent.`,
+    `Effective Camelot: ${host.analysis!.key.camelot} → ${keyAfterPitchFader(host, targetBpm).camelot} + ${guest.analysis!.key.camelot} → ${keyAfterPitchFader(guest, targetBpm).camelot}${harmonicCompatible ? ' · compatible' : ' · caution: harmonic clash possible'}.`,
+    `Beat-locked ${targetBpm} BPM · ±${syncError.toFixed(1)}% pitch-fader sync · effective keys checked after tempo sync.`,
+    `${slots.length} editable ${settings.sampleBeats}-beat slots · use the timeline controls to mute or restore each stem lane.`,
+  ];
+  const energyCurve: number[] = [];
+  for (let bucket = 0; bucket < 64; bucket++) {
+    const time = ((bucket + 0.5) / 64) * total;
+    let energy = 0;
+    for (const layer of layers) {
+      if (time < layer.startAt || time > layer.endAt) continue;
+      const source = layer.trackId === host.id ? host : guest;
+      const sourceTime = layer.inAt + (time - layer.startAt) * layer.rate;
+      const weight = layer.stem === 'bass' || layer.stem === 'drums' ? 0.8
+        : layer.stem === 'vocals' ? 0.78 : 0.7;
+      energy = Math.max(energy, sampleCurve(source.analysis!.beatMap.energyCurve, sourceTime, source.analysis!.duration, source.analysis!.energy) * weight);
+    }
+    energyCurve.push(clamp(energy || 0.1, 0.05, 1));
+  }
+  return {
+    layers,
+    events,
+    sections,
+    totalDuration: total,
+    targetBpm,
+    sampleBeats: settings.sampleBeats,
+    style: 'harmonic',
+    energyCurve,
+    maxSimultaneous: Math.max(0, ...sections.map((section) => activeAt(section.startAt + 0.05).length)),
+    harmonyNotes,
+    excludedTrackIds: ready.filter((track) => track.id !== host.id && track.id !== guest.id).map((track) => track.id),
+    selectedTrackIds: selectedIds,
+    blockCount: slots.length,
+    variation: 0,
+    mode: 'manual',
   };
 }
 

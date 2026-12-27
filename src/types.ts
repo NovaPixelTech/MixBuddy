@@ -40,6 +40,8 @@ export type TrackAnalysis = {
   mood: string;
   key: MusicalKey;
   bands: { low: number; mid: number; high: number };
+  /** 64 coarse, normalised chroma vectors for phrase-level harmonic matching. */
+  chromaCurve?: number[][];
   beatMap: BeatMap;
 };
 

@@ -95,7 +95,12 @@ export function detectKeyAndBands(
   mono: Float32Array,
   sampleRate: number,
   buckets = 64,
-): { key: MusicalKey; bands: { low: number; mid: number; high: number }; bandCurve: { low: number[]; mid: number[]; high: number[] } } {
+): {
+  key: MusicalKey;
+  bands: { low: number; mid: number; high: number };
+  bandCurve: { low: number[]; mid: number[]; high: number[] };
+  chromaCurve: number[][];
+} {
   const step = Math.max(1, Math.round(sampleRate / 22050));
   const effRate = sampleRate / step;
   const n = Math.floor(mono.length / step);
@@ -108,6 +113,7 @@ export function detectKeyAndBands(
   for (let i = 0; i < frameSize; i++) hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (frameSize - 1));
 
   const chroma = new Float64Array(12);
+  const chromaCurve = Array.from({ length: buckets }, () => new Float64Array(12));
   const low = new Float64Array(buckets);
   const mid = new Float64Array(buckets);
   const high = new Float64Array(buckets);
@@ -119,6 +125,7 @@ export function detectKeyAndBands(
       key: ALL_KEYS[0],
       bands: { low: 0.33, mid: 0.34, high: 0.33 },
       bandCurve: { low: Array(buckets).fill(0.5), mid: Array(buckets).fill(0.5), high: Array(buckets).fill(0.5) },
+      chromaCurve: Array.from({ length: buckets }, () => Array(12).fill(1 / 12)),
     };
   }
   const targetFrames = Math.min(maxFrames, 220);
@@ -150,6 +157,7 @@ export function detectKeyAndBands(
         const midi = 69 + 12 * Math.log2(hz / 440);
         const pc = ((Math.round(midi) % 12) + 12) % 12;
         chroma[pc] += mag2;
+        chromaCurve[bucket][pc] += mag2;
       }
     }
     low[bucket] += bLow;
@@ -192,6 +200,10 @@ export function detectKeyAndBands(
   const lowCurve = norm(low);
   const midCurve = norm(mid);
   const highCurve = norm(high);
+  const normalisedChromaCurve = chromaCurve.map((row) => {
+    const total = row.reduce((sum, value) => sum + value, 0);
+    return total > 1e-12 ? Array.from(row, (value) => value / total) : Array(12).fill(1 / 12);
+  });
   const avg = (arr: number[]) => arr.reduce((x, y) => x + y, 0) / (arr.length || 1);
   const l = avg(lowCurve), m = avg(midCurve), h = avg(highCurve);
   const sum = l + m + h || 1;
@@ -200,6 +212,7 @@ export function detectKeyAndBands(
     key: best,
     bands: { low: l / sum, mid: m / sum, high: h / sum },
     bandCurve: { low: lowCurve, mid: midCurve, high: highCurve },
+    chromaCurve: normalisedChromaCurve,
   };
 }
 

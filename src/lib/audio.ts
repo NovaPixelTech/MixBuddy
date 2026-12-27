@@ -233,7 +233,7 @@ export function analyzeBuffer(buffer: AudioBuffer): TrackAnalysis {
     if (smoothed[b] >= peak * 0.65) { outroStart = (b / buckets) * duration; break; }
   }
 
-  const { key, bands, bandCurve } = detectKeyAndBands(mono, sampleRate, buckets);
+  const { key, bands, bandCurve, chromaCurve } = detectKeyAndBands(mono, sampleRate, buckets);
 
   return {
     bpm,
@@ -243,6 +243,7 @@ export function analyzeBuffer(buffer: AudioBuffer): TrackAnalysis {
     mood: describeMood(energy, brightness, bpm),
     key,
     bands,
+    chromaCurve,
     beatMap: {
       bpm,
       phase: Math.round(bestPhase * 1000) / 1000,

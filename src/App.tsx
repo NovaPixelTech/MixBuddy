@@ -15,11 +15,16 @@ import {
 } from './lib/audio';
 import { suggestCompatibleKeyGroup } from './lib/key';
 import {
+  buildManualMashupPlan,
   buildMashupPlan,
   chooseMashupStemPair,
+  inspectMashupPair,
+  makeDefaultManualSlots,
   MASHUP_SAMPLE_BEATS,
   MASHUP_STYLES,
   renderMashupMp3,
+  type MashupEditorMode,
+  type MashupManualSettings,
   type MashupPlan,
   type MashupSettings,
 } from './lib/mashup';
@@ -85,6 +90,19 @@ type LaneLayer = {
   endAt: number;
   band: string;
 };
+
+const MASHUP_SECTION_FALLBACKS = ['intro', 'verse', 'chorus', 'bridge', 'instrumental', 'outro'];
+const MANUAL_STEM_TOGGLES = [
+  { key: 'other', label: 'Other' },
+  { key: 'drums', label: 'Drums' },
+  { key: 'bass', label: 'Bass' },
+  { key: 'vocals', label: 'Guest vocal' },
+] as const;
+
+function mashupSectionOptions(track: Track | null, selected: string): string[] {
+  const labels = track?.sections?.map((section) => section.label) ?? [];
+  return [...new Set([...MASHUP_SECTION_FALLBACKS, ...labels, selected].filter(Boolean))];
+}
 
 function LayerTimeline({ tracks, layers, totalDuration, playhead }: {
   tracks: Track[];
@@ -160,6 +178,13 @@ function App() {
 
   const [mashupSelection, setMashupSelection] = useState<string[] | null>(null);
   const [mashupSettings, setMashupSettings] = useState<MashupSettings>({ sampleBeats: 32, style: 'energy' });
+  const [mashupEditorMode, setMashupEditorMode] = useState<MashupEditorMode>('suggested');
+  const [manualMashupSettings, setManualMashupSettings] = useState<MashupManualSettings>(() => ({
+    hostTrackId: '',
+    guestTrackId: '',
+    sampleBeats: 32,
+    slots: makeDefaultManualSlots(),
+  }));
   const [mashupOutputs, setMashupOutputs] = useState<MashupOutput[]>([]);
   const [activeMashupId, setActiveMashupId] = useState<string | null>(null);
   const [isMashupRendering, setIsMashupRendering] = useState(false);
@@ -215,6 +240,26 @@ function App() {
   const activeMashup = mashupOutputs.find((output) => output.id === activeMashupId) ?? null;
   const mashupUrl = activeMashup?.url ?? null;
   const mashupPlan = activeMashup?.plan ?? null;
+  const suggestedMashupPair = useMemo(
+    () => chooseMashupStemPair(readyTracks, mashupSettings, 0),
+    [readyTracks, mashupSettings],
+  );
+  const manualHostTrack = readyTracks.find((track) => track.id === manualMashupSettings.hostTrackId)
+    ?? suggestedMashupPair?.host
+    ?? readyTracks[0]
+    ?? null;
+  const manualGuestCandidate = readyTracks.find((track) => track.id === manualMashupSettings.guestTrackId)
+    ?? suggestedMashupPair?.guest
+    ?? readyTracks.find((track) => track.id !== manualHostTrack?.id)
+    ?? null;
+  const manualGuestTrack = manualGuestCandidate?.id !== manualHostTrack?.id
+    ? manualGuestCandidate
+    : readyTracks.find((track) => track.id !== manualHostTrack?.id) ?? null;
+  const manualStemsReady = Boolean(manualHostTrack?.stems && manualGuestTrack?.stems
+    && manualHostTrack.id !== manualGuestTrack.id);
+  const manualCompatibility = manualHostTrack && manualGuestTrack && manualHostTrack.id !== manualGuestTrack.id
+    ? inspectMashupPair(manualHostTrack, manualGuestTrack)
+    : null;
   const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
   const isConstrainedDevice = useMemo(() => isMobileOrLowMemoryDevice(), []);
   const isWebKit = useMemo(() => isWebKitBrowser(), []);
@@ -470,6 +515,110 @@ function App() {
   const selectAllMashupTracks = () => setMashupSelection(null);
   const clearMashupSelection = () => setMashupSelection([]);
 
+  const updateManualSlot = (
+    index: number,
+    patch: Partial<MashupManualSettings['slots'][number]>,
+  ) => {
+    setManualMashupSettings((previous) => ({
+      ...previous,
+      slots: previous.slots.map((slot, slotIndex) => (
+        slotIndex === index ? { ...slot, ...patch } : slot
+      )),
+    }));
+  };
+
+  const addManualSlot = () => {
+    setManualMashupSettings((previous) => ({
+      ...previous,
+      slots: previous.slots.length >= 12
+        ? previous.slots
+        : [...previous.slots, {
+          hostSection: 'chorus',
+          guestSection: 'chorus',
+          other: true,
+          drums: true,
+          bass: true,
+          vocals: true,
+        }],
+    }));
+  };
+
+  const removeManualSlot = () => {
+    setManualMashupSettings((previous) => ({
+      ...previous,
+      slots: previous.slots.length > 1 ? previous.slots.slice(0, -1) : previous.slots,
+    }));
+  };
+
+  const resetManualSlots = () => {
+    setManualMashupSettings((previous) => ({
+      ...previous,
+      slots: makeDefaultManualSlots(),
+    }));
+  };
+
+  const changeManualHost = (hostTrackId: string) => {
+    setManualMashupSettings((previous) => ({
+      ...previous,
+      hostTrackId,
+      guestTrackId: previous.guestTrackId === hostTrackId
+        ? (readyTracks.find((track) => track.id !== hostTrackId)?.id ?? '')
+        : previous.guestTrackId,
+    }));
+  };
+
+  const changeManualGuest = (guestTrackId: string) => {
+    setManualMashupSettings((previous) => ({ ...previous, guestTrackId }));
+  };
+
+  const prepareMashupSources = async (
+    sourceTracks: Track[],
+    pair: { host: Track; guest: Track } | null,
+  ): Promise<Track[]> => {
+    let prepared = [...sourceTracks];
+    if (!pair) return prepared;
+    if (isConstrainedDevice) {
+      setMashupMessage('Mobile-safe mode · using lightweight full-mix planner');
+      return prepared.map((track) => ({ ...track, stems: undefined }));
+    }
+
+    const preparedById = new Map(prepared.map((track) => [track.id, track]));
+    try {
+      setMashupMessage('Analyzing verse, chorus and bridge sections locally…');
+      const structured = await analyzeTrackStructures([pair.host, pair.guest], (progress, message) => {
+        setMashupProgress(Math.min(0.2, 0.02 + progress * 0.5));
+        setMashupMessage(message);
+      });
+      for (const track of structured) preparedById.set(track.id, track);
+    } catch (error) {
+      console.warn('Local section analysis unavailable; continuing with beat-grid analysis.', error);
+      setMashupMessage('Section AI unavailable · using beat-grid fallback');
+    }
+
+    for (const id of [pair.host.id, pair.guest.id]) {
+      const track = preparedById.get(id);
+      if (!track?.buffer || track.stems) continue;
+      try {
+        setMashupMessage(`Separating stems locally · ${track.name}`);
+        const stems = await makeTrackStems(track.buffer, (progress, message) => {
+          setMashupProgress(0.2 + progress * 0.42 / 2);
+          setMashupMessage(message);
+        });
+        preparedById.set(id, { ...track, stems });
+      } catch (error) {
+        console.warn(`Could not separate ${track.name}; using full-mix fallback.`, error);
+        setMashupMessage('Stem separation unavailable · using full-mix fallback');
+      }
+    }
+    const activeStemIds = new Set([pair.host.id, pair.guest.id]);
+    prepared = prepared.map((track) => {
+      const next = preparedById.get(track.id) ?? track;
+      return activeStemIds.has(track.id) ? next : { ...next, stems: undefined };
+    });
+    setTracks((previous) => previous.map((track) => preparedById.get(track.id) ?? track));
+    return prepared;
+  };
+
   const handleGenerateMashup = async () => {
     if (mashupSelectedIds.length < 2) {
       showToast('Select at least 2 ready tracks to build a mashup.');
@@ -486,45 +635,8 @@ function App() {
     const token = ++mashupGenerationTokenRef.current;
     try {
       const variation = mashupCounterRef.current;
-      let prepared = [...chosen];
       const pair = chooseMashupStemPair(chosen, mashupSettings, variation);
-      if (pair && !isConstrainedDevice) {
-        const preparedById = new Map(prepared.map((track) => [track.id, track]));
-        try {
-          setMashupMessage('Analyzing verse, chorus and bridge sections locally…');
-          const structured = await analyzeTrackStructures([pair.host, pair.guest], (progress, message) => {
-            setMashupProgress(Math.min(0.2, 0.02 + progress * 0.5));
-            setMashupMessage(message);
-          });
-          for (const track of structured) preparedById.set(track.id, track);
-        } catch (error) {
-          console.warn('Local section analysis unavailable; continuing with beat-grid analysis.', error);
-          setMashupMessage('Section AI unavailable · using beat-grid fallback');
-        }
-
-        for (const id of [pair.host.id, pair.guest.id]) {
-          const track = preparedById.get(id);
-          if (!track?.buffer || track.stems) continue;
-          try {
-            setMashupMessage(`Separating stems locally · ${track.name}`);
-            const stems = await makeTrackStems(track.buffer, (progress, message) => {
-              setMashupProgress(0.2 + progress * 0.42 / 2);
-              setMashupMessage(message);
-            });
-            preparedById.set(id, { ...track, stems });
-          } catch (error) {
-            console.warn(`Could not separate ${track.name}; using full-mix fallback.`, error);
-            setMashupMessage('Stem separation unavailable · using full-mix fallback');
-          }
-        }
-        prepared = prepared.map((track) => preparedById.get(track.id) ?? track);
-        const activeStemIds = new Set([pair.host.id, pair.guest.id]);
-        prepared = prepared.map((track) => activeStemIds.has(track.id) ? track : { ...track, stems: undefined });
-        setTracks((previous) => previous.map((track) => preparedById.get(track.id) ?? track));
-      } else if (isConstrainedDevice) {
-        prepared = prepared.map((track) => ({ ...track, stems: undefined }));
-        setMashupMessage('Mobile-safe mode · using lightweight full-mix planner');
-      }
+      const prepared = await prepareMashupSources(chosen, pair);
 
       setMashupProgress(0.62);
       setMashupMessage('Arranging section-aware phrases…');
@@ -561,6 +673,119 @@ function App() {
     } catch (err) {
       console.error(err);
       showToast('Something went wrong while rendering the mashup.');
+    } finally {
+      setIsMashupRendering(false);
+      setMashupProgress(1);
+      setMashupMessage('');
+    }
+  };
+
+  const handleGenerateManualMashup = async () => {
+    if (isConstrainedDevice) {
+      showToast('Manual stem editing needs a desktop/laptop because stem extraction is memory-intensive.');
+      return;
+    }
+    const host = manualHostTrack;
+    const guest = manualGuestTrack;
+    if (!host || !guest || host.id === guest.id) {
+      showToast('Choose different host and guest tracks.');
+      return;
+    }
+    const selectedIds = [...new Set([...mashupSelectedIds, host.id, guest.id])];
+    const chosen = readyTracks.filter((track) => selectedIds.includes(track.id));
+    setIsMashupRendering(true);
+    setMashupProgress(0);
+    setMashupMessage('Preparing the manual stem editor…');
+    audioRef.current?.pause();
+    setIsPlaying(false);
+    mashupAudioRef.current?.pause();
+    setMashupIsPlaying(false);
+    const token = ++mashupGenerationTokenRef.current;
+    try {
+      const prepared = await prepareMashupSources(chosen, { host, guest });
+      const preparedHost = prepared.find((track) => track.id === host.id);
+      const preparedGuest = prepared.find((track) => track.id === guest.id);
+      if (!preparedHost?.stems || !preparedGuest?.stems) {
+        showToast('Stem preparation failed. Try shorter tracks or use the suggested mode.');
+        return;
+      }
+      setMashupProgress(0.62);
+      setMashupMessage('Rendering your manual stem arrangement…');
+      const manualPlan = buildManualMashupPlan(prepared, selectedIds, {
+        ...manualMashupSettings,
+        hostTrackId: host.id,
+        guestTrackId: guest.id,
+      });
+      const buffer = await renderMashupMp3(prepared, manualPlan, (progress) => {
+        setMashupProgress(0.62 + progress * 0.38);
+        setMashupMessage('Rendering your manual stem arrangement…');
+      });
+      if (token !== mashupGenerationTokenRef.current) return;
+      const url = URL.createObjectURL(buffer);
+      mashupUrlsRef.current.add(url);
+      const nextNumber = mashupCounterRef.current + 1;
+      const output: MashupOutput = {
+        id: `mashup-${nextNumber}`,
+        number: nextNumber,
+        plan: manualPlan,
+        url,
+        duration: manualPlan.totalDuration,
+      };
+      mashupCounterRef.current = nextNumber;
+      const nextOutputs = [...mashupOutputs, output];
+      if (nextOutputs.length > MAX_SAVED_VERSIONS) {
+        const [oldest] = nextOutputs;
+        URL.revokeObjectURL(oldest.url);
+        mashupUrlsRef.current.delete(oldest.url);
+        nextOutputs.shift();
+      }
+      setMashupOutputs(nextOutputs);
+      setActiveMashupId(output.id);
+      setMashupDuration(manualPlan.totalDuration);
+      setMashupPlayhead(0);
+      showToast(`Manual mashup version ${nextNumber} is ready.`);
+    } catch (error) {
+      console.error(error);
+      showToast('Something went wrong while rendering the manual mashup.');
+    } finally {
+      setIsMashupRendering(false);
+      setMashupProgress(1);
+      setMashupMessage('');
+    }
+  };
+
+  const handlePrepareManualSources = async () => {
+    if (isConstrainedDevice) {
+      showToast('Manual stem editing needs a desktop/laptop because stem extraction is memory-intensive.');
+      return;
+    }
+    const host = manualHostTrack;
+    const guest = manualGuestTrack;
+    if (!host || !guest || host.id === guest.id) {
+      showToast('Choose different host and guest tracks.');
+      return;
+    }
+    const selectedIds = [...new Set([...mashupSelectedIds, host.id, guest.id])];
+    const chosen = readyTracks.filter((track) => selectedIds.includes(track.id));
+    setIsMashupRendering(true);
+    setMashupProgress(0);
+    setMashupMessage('Preparing stems and section labels locally…');
+    audioRef.current?.pause();
+    setIsPlaying(false);
+    mashupAudioRef.current?.pause();
+    setMashupIsPlaying(false);
+    const token = ++mashupGenerationTokenRef.current;
+    try {
+      const prepared = await prepareMashupSources(chosen, { host, guest });
+      if (token !== mashupGenerationTokenRef.current) return;
+      const preparedHost = prepared.find((track) => track.id === host.id);
+      const preparedGuest = prepared.find((track) => track.id === guest.id);
+      showToast(preparedHost?.stems && preparedGuest?.stems
+        ? 'Stems and LinkSeg section labels are ready.'
+        : 'Section labels are ready, but stem separation needs another attempt.');
+    } catch (error) {
+      console.error(error);
+      showToast('Could not prepare the local stems and section labels.');
     } finally {
       setIsMashupRendering(false);
       setMashupProgress(1);
@@ -1398,76 +1623,285 @@ function App() {
                 </div>
               </div>
 
-              <div className="mashup-controls">
-                <label className="field">
-                  <span className="field-label">Sample phrase length</span>
-                  <div className="mini-pills">
-                    {MASHUP_SAMPLE_BEATS.map((beats) => (
-                      <button
-                        key={beats}
-                        type="button"
-                        className={`mini-pill ${mashupSettings.sampleBeats === beats ? 'active' : ''}`}
-                        onClick={() => setMashupSettings((p) => ({ ...p, sampleBeats: beats }))}
-                      >
-                        {beats} beats
-                      </button>
-                    ))}
-                  </div>
-                  <p className="duration-help">Climax phrases are cut on the bar grid and locked to one shared tempo — original keys, no time-stretch.</p>
-                </label>
-                <label className="field">
-                  <span className="field-label">Mashup approach</span>
-                  <div className="style-pills mashup-style-pills">
-                    {MASHUP_STYLES.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className={`style-pill ${mashupSettings.style === s.id ? 'active' : ''}`}
-                        onClick={() => setMashupSettings((p) => ({ ...p, style: s.id }))}
-                      >
-                        <span className="style-pill-name">{s.name}</span>
-                        <span className="style-pill-desc">{s.desc}</span>
-                      </button>
-                    ))}
-                  </div>
-                </label>
-              </div>
-
-              <div className="generate-box">
+              <div className="mashup-editor-tabs" role="tablist" aria-label="Mashup workflow">
                 <button
                   type="button"
-                  className={`btn-generate ${isMashupRendering ? 'is-working' : ''}`}
-                  onClick={() => void handleGenerateMashup()}
-                  disabled={isMashupRendering || analyzing || mashupSelectedIds.length < 2}
+                  role="tab"
+                  aria-selected={mashupEditorMode === 'suggested'}
+                  className={`mashup-editor-tab ${mashupEditorMode === 'suggested' ? 'active' : ''}`}
+                  onClick={() => setMashupEditorMode('suggested')}
                 >
-                  <span className="btn-generate-glow" />
-                  <span className="btn-generate-inner">
-                    {isMashupRendering ? (
-                      <>
-                        <span className="spinner" />
-                        {mashupMessage || 'Building mashup…'} {Math.round(mashupProgress * 100)}%
-                      </>
-                    ) : analyzing ? (
-                      <>
-                        <span className="spinner" />
-                        Analyzing tracks…
-                      </>
-                    ) : (
-                      <>
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 15V9m4 9V6m4 12V3m4 15V9m4 6V6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
-                        {mashupOutputs.length ? 'Generate another mashup' : 'Generate Mashup'}
-                      </>
-                    )}
-                  </span>
+                  AI suggestion
+                  <small>Ranked starting point</small>
                 </button>
-                <p className="generate-note">
-                  {mashupSelectedIds.length < 2
-                    ? 'Select at least 2 ready tracks to build a mashup.'
-                    : isConstrainedDevice
-                      ? `${mashupSelectedIds.length} tracks selected · mobile-safe full-mix fallback (no heavy stem model).`
-                      : `${mashupSelectedIds.length} tracks selected · local AI chooses a host + guest, labels sections, separates stems and ranks musical phrases.`}
-                </p>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mashupEditorMode === 'manual'}
+                  className={`mashup-editor-tab ${mashupEditorMode === 'manual' ? 'active' : ''}`}
+                  onClick={() => setMashupEditorMode('manual')}
+                >
+                  Manual stem editor
+                  <small>Arrange phrase slots yourself</small>
+                </button>
               </div>
+
+              {mashupEditorMode === 'suggested' ? (
+                <>
+                  <div className="mashup-controls">
+                    <label className="field">
+                      <span className="field-label">Sample phrase length</span>
+                      <div className="mini-pills">
+                        {MASHUP_SAMPLE_BEATS.map((beats) => (
+                          <button
+                            key={beats}
+                            type="button"
+                            className={`mini-pill ${mashupSettings.sampleBeats === beats ? 'active' : ''}`}
+                            onClick={() => setMashupSettings((p) => ({ ...p, sampleBeats: beats }))}
+                          >
+                            {beats} beats
+                          </button>
+                        ))}
+                      </div>
+                      <p className="duration-help">Climax phrases are cut on the bar grid and locked to one shared tempo — original keys, no time-stretch.</p>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Mashup approach</span>
+                      <div className="style-pills mashup-style-pills">
+                        {MASHUP_STYLES.map((s) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            className={`style-pill ${mashupSettings.style === s.id ? 'active' : ''}`}
+                            onClick={() => setMashupSettings((p) => ({ ...p, style: s.id }))}
+                          >
+                            <span className="style-pill-name">{s.name}</span>
+                            <span className="style-pill-desc">{s.desc}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </label>
+                  </div>
+
+                  <div className="generate-box">
+                    <button
+                      type="button"
+                      className={`btn-generate ${isMashupRendering ? 'is-working' : ''}`}
+                      onClick={() => void handleGenerateMashup()}
+                      disabled={isMashupRendering || analyzing || mashupSelectedIds.length < 2}
+                    >
+                      <span className="btn-generate-glow" />
+                      <span className="btn-generate-inner">
+                        {isMashupRendering ? (
+                          <>
+                            <span className="spinner" />
+                            {mashupMessage || 'Building mashup…'} {Math.round(mashupProgress * 100)}%
+                          </>
+                        ) : analyzing ? (
+                          <>
+                            <span className="spinner" />
+                            Analyzing tracks…
+                          </>
+                        ) : (
+                          <>
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 15V9m4 9V6m4 12V3m4 15V9m4 6V6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                            {mashupOutputs.length ? 'Generate another mashup' : 'Generate Mashup'}
+                          </>
+                        )}
+                      </span>
+                    </button>
+                    <p className="generate-note">
+                      {mashupSelectedIds.length < 2
+                        ? 'Select at least 2 ready tracks to build a mashup.'
+                        : isConstrainedDevice
+                          ? `${mashupSelectedIds.length} tracks selected · mobile-safe full-mix fallback (no heavy stem model).`
+                          : `${mashupSelectedIds.length} tracks selected · local AI chooses a host + guest, labels sections, separates stems and ranks musical phrases.`}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <div className="manual-editor">
+                  <p className="manual-editor-intro">
+                    Choose a host instrumental and guest vocal, then decide which stems play in each bar-locked phrase slot. Audio stays local; rendering prepares HTDemucs stems and LinkSeg section labels on this device.
+                  </p>
+
+                  <div className="manual-pair-grid">
+                    <label className="field">
+                      <span className="field-label">Host instrumental</span>
+                      <select
+                        className="vocal-select"
+                        value={manualHostTrack?.id ?? ''}
+                        onChange={(event) => changeManualHost(event.target.value)}
+                        disabled={isMashupRendering || analyzing}
+                      >
+                        {readyTracks.map((track) => (
+                          <option key={track.id} value={track.id}>{track.name}</option>
+                        ))}
+                      </select>
+                      <small className="manual-select-meta">
+                        {manualHostTrack?.analysis ? `${Math.round(manualHostTrack.analysis.bpm)} BPM · ${manualHostTrack.analysis.key.camelot} · ${manualHostTrack.analysis.mood}` : 'Choose a ready track'}
+                      </small>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Guest vocal</span>
+                      <select
+                        className="vocal-select"
+                        value={manualGuestTrack?.id ?? ''}
+                        onChange={(event) => changeManualGuest(event.target.value)}
+                        disabled={isMashupRendering || analyzing}
+                      >
+                        {readyTracks.filter((track) => track.id !== manualHostTrack?.id).map((track) => (
+                          <option key={track.id} value={track.id}>{track.name}</option>
+                        ))}
+                      </select>
+                      <small className="manual-select-meta">
+                        {manualGuestTrack?.analysis ? `${Math.round(manualGuestTrack.analysis.bpm)} BPM · ${manualGuestTrack.analysis.key.camelot} · ${manualGuestTrack.analysis.mood}` : 'Choose a ready track'}
+                      </small>
+                    </label>
+                  </div>
+
+                  {manualCompatibility && (
+                    <div className={`manual-compatibility ${manualCompatibility.harmonic ? 'compatible' : 'warning'}`} role="status">
+                      <strong>{manualCompatibility.harmonic ? 'Harmonic warning check passed' : 'Harmonic caution'}</strong>
+                      <span>
+                        {manualHostTrack?.analysis?.key.camelot} → {manualCompatibility.hostEffectiveCamelot}
+                        {' + '}
+                        {manualGuestTrack?.analysis?.key.camelot} → {manualCompatibility.guestEffectiveCamelot}
+                        {' · target '}
+                        {Math.round(manualCompatibility.targetBpm)} BPM
+                      </span>
+                      <small>
+                        {manualCompatibility.harmonic
+                          ? `Keys remain Camelot-compatible after pitch-fader sync; tempo distance is ${manualCompatibility.tempoDeltaPercent.toFixed(1)}%.`
+                          : `The selected phrases may clash harmonically after pitch-fader sync; try another guest or use shorter slots. Tempo distance is ${manualCompatibility.tempoDeltaPercent.toFixed(1)}%.`}
+                      </small>
+                    </div>
+                  )}
+
+                  <div className="manual-editor-toolbar">
+                    <div className="field">
+                      <span className="field-label">Phrase size</span>
+                      <div className="mini-pills">
+                        {MASHUP_SAMPLE_BEATS.map((beats) => (
+                          <button
+                            key={beats}
+                            type="button"
+                            className={`mini-pill ${manualMashupSettings.sampleBeats === beats ? 'active' : ''}`}
+                            onClick={() => setManualMashupSettings((previous) => ({ ...previous, sampleBeats: beats }))}
+                          >
+                            {beats} beats
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="manual-slot-actions">
+                      <button type="button" className="btn-ghost" onClick={addManualSlot} disabled={manualMashupSettings.slots.length >= 12}>+ Add slot</button>
+                      <button type="button" className="btn-ghost" onClick={removeManualSlot} disabled={manualMashupSettings.slots.length <= 1}>Remove last</button>
+                      <button type="button" className="btn-ghost" onClick={resetManualSlots}>Reset</button>
+                    </div>
+                  </div>
+
+                  <div className="manual-slot-list">
+                    {manualMashupSettings.slots.map((slot, index) => (
+                      <div className="manual-slot" key={`manual-slot-${index}`}>
+                        <div className="manual-slot-head">
+                          <strong>Slot {index + 1}</strong>
+                          <span>{slot.hostSection} + {slot.guestSection}</span>
+                        </div>
+                        <div className="manual-slot-selects">
+                          <label className="field">
+                            <span className="field-label">Host phrase</span>
+                            <select
+                              className="vocal-select"
+                              value={slot.hostSection}
+                              onChange={(event) => updateManualSlot(index, { hostSection: event.target.value })}
+                            >
+                              {mashupSectionOptions(manualHostTrack, slot.hostSection).map((section) => (
+                                <option key={section} value={section}>{section}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span className="field-label">Guest vocal phrase</span>
+                            <select
+                              className="vocal-select"
+                              value={slot.guestSection}
+                              onChange={(event) => updateManualSlot(index, { guestSection: event.target.value })}
+                            >
+                              {mashupSectionOptions(manualGuestTrack, slot.guestSection).map((section) => (
+                                <option key={section} value={section}>{section}</option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                        <div className="manual-stem-toggles" aria-label={`Stems in slot ${index + 1}`}>
+                          {MANUAL_STEM_TOGGLES.map((toggle) => (
+                            <button
+                              key={toggle.key}
+                              type="button"
+                              className={`manual-stem-toggle ${slot[toggle.key] ? 'active' : ''}`}
+                              aria-pressed={slot[toggle.key]}
+                              onClick={() => updateManualSlot(index, { [toggle.key]: !slot[toggle.key] })}
+                            >
+                              <span aria-hidden="true">{slot[toggle.key] ? '✓' : '＋'}</span>
+                              {toggle.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="manual-prep-row">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void handlePrepareManualSources()}
+                      disabled={isMashupRendering || analyzing || isConstrainedDevice || !manualHostTrack || !manualGuestTrack || manualHostTrack.id === manualGuestTrack.id}
+                    >
+                      {isMashupRendering ? 'Preparing locally…' : 'Prepare stems & labels'}
+                    </button>
+                    <span>
+                      {manualStemsReady
+                        ? 'HTDemucs stems ready · LinkSeg labels will appear in the slot menus.'
+                        : 'Optional: prepare local HTDemucs stems and LinkSeg labels before rendering.'}
+                    </span>
+                  </div>
+
+                  <div className="generate-box">
+                    <button
+                      type="button"
+                      className={`btn-generate ${isMashupRendering ? 'is-working' : ''}`}
+                      onClick={() => void handleGenerateManualMashup()}
+                      disabled={isMashupRendering || analyzing || isConstrainedDevice || !manualHostTrack || !manualGuestTrack || manualHostTrack.id === manualGuestTrack.id}
+                    >
+                      <span className="btn-generate-glow" />
+                      <span className="btn-generate-inner">
+                        {isMashupRendering ? (
+                          <>
+                            <span className="spinner" />
+                            {mashupMessage || 'Rendering manual preview…'} {Math.round(mashupProgress * 100)}%
+                          </>
+                        ) : (
+                          <>
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 15V9m4 9V6m4 12V3m4 15V9m4 6V6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
+                            Render manual preview
+                          </>
+                        )}
+                      </span>
+                    </button>
+                    <p className="generate-note">
+                      {isConstrainedDevice
+                        ? 'Manual stem editing is disabled on this memory-constrained device; use the AI suggestion fallback.'
+                        : !manualHostTrack || !manualGuestTrack
+                          ? 'Choose two ready tracks to start the manual editor.'
+                          : manualStemsReady
+                            ? 'Stems are ready · render again after changing a slot to preview the synchronized arrangement.'
+                            : 'Rendering prepares the two selected stem sets locally, then previews this phrase arrangement.'}
+                    </p>
+                  </div>
+                </div>
+              )}
             </>
           )}
 
@@ -1476,7 +1910,7 @@ function App() {
               <div className="mashup-result-head">
                 <div>
                   <h3 className="panel-title">Mashup · Version {activeMashup?.number}</h3>
-                  <p className="panel-sub">{mashupPlan.mode === 'stem-aware' ? 'Stem-aware AI arrangement' : 'Full-mix fallback'} · {mashupPlan.blockCount} × {mashupPlan.sampleBeats}-beat phrase blocks · {mashupPlan.targetBpm} BPM · {formatTime(mashupPlan.totalDuration)} · max {mashupPlan.maxSimultaneous} simultaneous layers</p>
+                  <p className="panel-sub">{mashupPlan.mode === 'manual' ? 'Manual stem arrangement' : mashupPlan.mode === 'stem-aware' ? 'Stem-aware AI arrangement' : 'Full-mix fallback'} · {mashupPlan.blockCount} × {mashupPlan.sampleBeats}-beat phrase blocks · {mashupPlan.targetBpm} BPM · {formatTime(mashupPlan.totalDuration)} · max {mashupPlan.maxSimultaneous} simultaneous layers</p>
                 </div>
                 <button className="btn-secondary" type="button" onClick={downloadMashup}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/></svg>
@@ -1561,8 +1995,10 @@ function App() {
                 />
               </div>
               <p className="vocal-caveat">
-                {mashupPlan.mode === 'stem-aware'
-                  ? 'Stem-aware local AI arrangement: one host instrumental, one guest vocal and separate drums/bass/other stems. LinkSeg labels sections; HTDemucs never uploads audio.'
+                {mashupPlan.mode === 'manual'
+                  ? 'Manual local stem arrangement: each slot uses the selected LinkSeg-labeled host and guest phrases, with independent drums, bass, other and vocal toggles. Re-render after edits to preview; HTDemucs never uploads audio.'
+                  : mashupPlan.mode === 'stem-aware'
+                    ? 'Stem-aware local AI arrangement: one host instrumental, one guest vocal and separate drums/bass/other stems. LinkSeg labels sections; HTDemucs never uploads audio.'
                   : 'Mashups are built entirely in your browser from your imported audio. Original keys are preserved via subtle pitch-fader sync (±8%) with no time-stretch; mobile uses the lightweight full-mix fallback.'}
               </p>
             </div>
