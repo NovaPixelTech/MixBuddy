@@ -17,15 +17,19 @@ import { suggestCompatibleKeyGroup } from './lib/key';
 import { SectionBlockPlayer, renderSectionArrangementMp3 } from './lib/blockPlayer';
 import { analyzeTrackStructures } from './lib/mashupAi';
 import {
-  CROSSFADE_OPTIONS,
+  JOIN_OPTIONS,
+  MAX_DECKS,
+  VOLUME_CURVES,
   buildSectionBlocks,
-  crossfadeSecondsFor,
-  inspectBlockTransitions,
-  layoutBlocks,
-  makeSequenceEntry,
-  type CrossfadeId,
+  inspectArrangementHints,
+  layoutDecks,
+  makeDeck,
+  makeDeckBlock,
+  type DeckBlock,
+  type JoinId,
+  type MashupDeck,
   type SectionBlock,
-  type SequenceEntry,
+  type VolumeCurve,
 } from './lib/sectionBlocks';
 import {
   disposeVocalRemovalWorker,
@@ -157,8 +161,12 @@ function App() {
   const [isAnalyzingSections, setIsAnalyzingSections] = useState(false);
   const [sectionProgress, setSectionProgress] = useState(0);
   const [sectionMessage, setSectionMessage] = useState('');
-  const [blockSequence, setBlockSequence] = useState<SequenceEntry[]>([]);
-  const [crossfadeId, setCrossfadeId] = useState<CrossfadeId>('short');
+  const [decks, setDecks] = useState<MashupDeck[]>(() => [
+    makeDeck('deck-a', 'Deck A'),
+    makeDeck('deck-b', 'Deck B'),
+  ]);
+  const [activeDeckId, setActiveDeckId] = useState('deck-a');
+  const [defaultJoin, setDefaultJoin] = useState<JoinId>('short');
   const [isBlockPlaying, setIsBlockPlaying] = useState(false);
   const [blockPlayhead, setBlockPlayhead] = useState(0);
   const [auditioningBlockId, setAuditioningBlockId] = useState<string | null>(null);
@@ -224,32 +232,30 @@ function App() {
     [sectionBlocks, blockLibraryFilter],
   );
   const analyzedTrackCount = readyTracks.filter((track) => track.sections?.length).length;
-  const validBlockSequence = useMemo(() => {
+  const validDecks = useMemo(() => {
     const validIds = new Set(allSectionBlocks.map((block) => block.id));
-    return blockSequence.filter((entry) => validIds.has(entry.block.id));
-  }, [allSectionBlocks, blockSequence]);
-  const crossfadeSeconds = crossfadeSecondsFor(crossfadeId);
-  const blockLayout = useMemo(
-    () => layoutBlocks(validBlockSequence, crossfadeSeconds),
-    [validBlockSequence, crossfadeSeconds],
-  );
-  const transitionHints = useMemo(() => inspectBlockTransitions(
-    validBlockSequence,
+    return decks.map((deck) => ({
+      ...deck,
+      blocks: deck.blocks.filter((entry) => validIds.has(entry.block.id)),
+    }));
+  }, [allSectionBlocks, decks]);
+  const arrangement = useMemo(() => layoutDecks(validDecks), [validDecks]);
+  const arrangementHints = useMemo(() => inspectArrangementHints(
+    validDecks,
     new Map(readyTracks.flatMap((track) => (
       track.analysis ? [[track.id, track.analysis.key] as const] : []
     ))),
     new Map(readyTracks.map((track) => [track.id, track.analysis?.bpm ?? 0])),
-  ), [validBlockSequence, readyTracks]);
-  const notableTransitions = transitionHints.filter(
-    (hint) => !hint.compatible || hint.bpmDeltaPercent > 8,
-  );
-  const activeBlockIndex = useMemo(() => {
-    for (let i = blockLayout.slots.length - 1; i >= 0; i--) {
-      const slot = blockLayout.slots[i];
-      if (blockPlayhead >= slot.startAt && blockPlayhead < slot.endAt) return i;
+  ), [validDecks, readyTracks]);
+  const activeClip = useMemo(() => {
+    for (let i = arrangement.clips.length - 1; i >= 0; i--) {
+      const clip = arrangement.clips[i];
+      if (blockPlayhead >= clip.startAt && blockPlayhead < clip.endAt) return clip;
     }
-    return -1;
-  }, [blockLayout.slots, blockPlayhead]);
+    return null;
+  }, [arrangement.clips, blockPlayhead]);
+  const activeDeck = validDecks.find((deck) => deck.id === activeDeckId) ?? validDecks[0] ?? null;
+  const totalBlockCount = validDecks.reduce((sum, deck) => sum + deck.blocks.length, 0);
   const selectedVocalTrack = readyTracks.find((track) => track.id === vocalTrackId) ?? readyTracks[0] ?? null;
   const isConstrainedDevice = useMemo(() => isMobileOrLowMemoryDevice(), []);
   const isWebKit = useMemo(() => isWebKitBrowser(), []);
@@ -328,7 +334,7 @@ function App() {
     setPlayhead(0);
     setDuration(0);
     stopBlockPlayback();
-    setBlockSequence([]);
+    setDecks((previous) => previous.map((deck) => ({ ...deck, blocks: [] })));
     setBlockExportUrl(null);
     if (blockExportUrlRef.current) {
       URL.revokeObjectURL(blockExportUrlRef.current);
@@ -541,7 +547,9 @@ function App() {
       return;
     }
     stopBlockPlayback();
-    if (force) setBlockSequence([]);
+    if (force) {
+      setDecks((previous) => previous.map((deck) => ({ ...deck, blocks: [] })));
+    }
     setIsAnalyzingSections(true);
     setSectionProgress(0);
     setSectionMessage('Loading local section model…');
@@ -571,24 +579,93 @@ function App() {
   const handleAddBlock = (block: SectionBlock) => {
     stopBlockPlayback();
     setBlockExportUrl(null);
-    setBlockSequence((previous) => [...previous, makeSequenceEntry(block)]);
+    const targetDeckId = activeDeck?.id ?? validDecks[0]?.id;
+    if (!targetDeckId) return;
+    setDecks((previous) => previous.map((deck) => (
+      deck.id === targetDeckId
+        ? { ...deck, blocks: [...deck.blocks, makeDeckBlock(block, defaultJoin)] }
+        : deck
+    )));
   };
 
-  const handleMoveBlock = (index: number, direction: -1 | 1) => {
+  const handleUpdateDeckBlock = (
+    deckId: string,
+    instanceId: string,
+    patch: Partial<Pick<DeckBlock, 'join' | 'volume' | 'curve'>>,
+  ) => {
     stopBlockPlayback();
-    setBlockSequence((previous) => {
+    setBlockExportUrl(null);
+    setDecks((previous) => previous.map((deck) => (
+      deck.id === deckId
+        ? {
+          ...deck,
+          blocks: deck.blocks.map((entry) => (
+            entry.instanceId === instanceId ? { ...entry, ...patch } : entry
+          )),
+        }
+        : deck
+    )));
+  };
+
+  const handleMoveDeckBlock = (deckId: string, index: number, direction: -1 | 1) => {
+    stopBlockPlayback();
+    setBlockExportUrl(null);
+    setDecks((previous) => previous.map((deck) => {
+      if (deck.id !== deckId) return deck;
       const target = index + direction;
-      if (target < 0 || target >= previous.length) return previous;
-      const copy = [...previous];
+      if (target < 0 || target >= deck.blocks.length) return deck;
+      const copy = [...deck.blocks];
       const [item] = copy.splice(index, 1);
       copy.splice(target, 0, item);
-      return copy;
-    });
+      return { ...deck, blocks: copy };
+    }));
   };
 
-  const handleRemoveBlock = (instanceId: string) => {
+  const handleRemoveDeckBlock = (deckId: string, instanceId: string) => {
     stopBlockPlayback();
-    setBlockSequence((previous) => previous.filter((entry) => entry.instanceId !== instanceId));
+    setBlockExportUrl(null);
+    setDecks((previous) => previous.map((deck) => (
+      deck.id === deckId
+        ? { ...deck, blocks: deck.blocks.filter((entry) => entry.instanceId !== instanceId) }
+        : deck
+    )));
+  };
+
+  const handleSetDeckOffset = (deckId: string, seconds: number) => {
+    stopBlockPlayback();
+    setBlockExportUrl(null);
+    const offset = Math.max(0, Math.min(900, Number.isFinite(seconds) ? seconds : 0));
+    setDecks((previous) => previous.map((deck) => (
+      deck.id === deckId ? { ...deck, startAt: offset } : deck
+    )));
+  };
+
+  const handleAlignDeckToEnd = (deckId: string) => {
+    const reference = validDecks.find((deck) => deck.id !== deckId
+      && deck.blocks.length > 0) ?? null;
+    const offset = reference
+      ? Math.max(...arrangement.clips
+        .filter((clip) => clip.deckId === reference.id)
+        .map((clip) => clip.endAt), 0)
+      : 0;
+    handleSetDeckOffset(deckId, Math.round(offset * 10) / 10);
+  };
+
+  const handleAddDeck = () => {
+    if (decks.length >= MAX_DECKS) return;
+    const letter = String.fromCharCode(65 + decks.length);
+    const id = `deck-${letter.toLowerCase()}-${uid().slice(0, 4)}`;
+    setDecks((previous) => [...previous, makeDeck(id, `Deck ${letter}`)]);
+    setActiveDeckId(id);
+  };
+
+  const handleRemoveDeck = (deckId: string) => {
+    if (decks.length <= 1) return;
+    stopBlockPlayback();
+    setBlockExportUrl(null);
+    const nextDecks = decks.filter((deck) => deck.id !== deckId);
+    setDecks(nextDecks);
+    if (activeDeckId === deckId) setActiveDeckId(nextDecks[0]?.id ?? '');
   };
 
   const handleAuditionBlock = (block: SectionBlock) => {
@@ -619,7 +696,7 @@ function App() {
       setBlockPlayhead(position);
       return;
     }
-    if (!validBlockSequence.length) {
+    if (!totalBlockCount) {
       showToast('Add section blocks to your timeline first.');
       return;
     }
@@ -630,8 +707,8 @@ function App() {
     setAuditioningBlockId(null);
     audioRef.current?.pause();
     setIsPlaying(false);
-    const resumeAt = blockPlayhead >= blockLayout.totalDuration - 0.05 ? 0 : blockPlayhead;
-    const started = player.play(validBlockSequence, buffers, crossfadeSeconds, resumeAt);
+    const resumeAt = blockPlayhead >= arrangement.totalDuration - 0.05 ? 0 : blockPlayhead;
+    const started = player.play(validDecks, buffers, resumeAt);
     if (started) {
       setIsBlockPlaying(true);
       setBlockPlayhead(resumeAt);
@@ -647,11 +724,11 @@ function App() {
     const buffers = new Map(readyTracks.flatMap((track) => (
       track.buffer ? [[track.id, track.buffer] as const] : []
     )));
-    player.play(validBlockSequence, buffers, crossfadeSeconds, time);
+    player.play(validDecks, buffers, time);
   };
 
   const handleExportBlocks = async () => {
-    if (!validBlockSequence.length) {
+    if (!totalBlockCount) {
       showToast('Add section blocks to your timeline first.');
       return;
     }
@@ -662,9 +739,8 @@ function App() {
         track.buffer ? [[track.id, track.buffer] as const] : []
       )));
       const blob = await renderSectionArrangementMp3(
-        validBlockSequence,
+        validDecks,
         buffers,
-        crossfadeSeconds,
         (progress) => setExportProgress(progress),
       );
       if (blockExportUrlRef.current) URL.revokeObjectURL(blockExportUrlRef.current);
@@ -1394,7 +1470,7 @@ function App() {
             <div className="vocal-output">
               <div className="vocal-output-copy">
                 <strong>{vocalOutput.mode === 'vocals' ? 'Acapella ready' : 'Instrumental ready'}</strong>
-                <span>{vocalOutput.sourceName} · {formatTime(vocalOutput.duration)} · WAV</span>
+                <span>{vocalOutput.sourceName} ┬À {formatTime(vocalOutput.duration)} ┬À WAV</span>
               </div>
               <audio className="vocal-preview" controls preload="none" src={vocalOutput.url}>
                 Your browser does not support audio playback.
@@ -1419,7 +1495,7 @@ function App() {
             <div>
               <p className="panel-step">05 / Section-block mashup</p>
               <h2 className="panel-title">Build your own mashup</h2>
-              <p className="panel-sub">LinkSeg finds whole sections &mdash; intro, verse, chorus, bridge, outro &mdash; and gives you the intact regions as blocks. Sequence them yourself and play your custom mashup in real time. No stems, no slicing, no uploads.</p>
+              <p className="panel-sub">LinkSeg finds whole sections &mdash; intro, verse, chorus, bridge, outro &mdash; and gives you the intact regions as blocks. Stack up to four parallel decks, set each block's own join, level and volume curve, and play your custom mashup in real time. No stems, no slicing, no uploads.</p>
               <p className="mashup-ai-attribution">
                 Local section AI: <a href="https://github.com/morgan76/LinkSeg" target="_blank" rel="noreferrer">LinkSeg</a> · M. Buisson, B. McFee &amp; S. Essid · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC-BY 4.0</a>
               </p>
@@ -1517,7 +1593,7 @@ function App() {
                       <div>
                         <p className="panel-step">01 / Section blocks</p>
                         <h3 className="block-section-title">Whole regions from your tracks</h3>
-                        <p className="block-section-help">Click a block to add it to your mashup, or press ▶ to audition the intact original region.</p>
+                        <p className="block-section-help">Press ▶ to audition an intact region, then add it to the active deck ({activeDeck?.name ?? 'Deck A'}).</p>
                       </div>
                       <span className="block-count">{sectionBlocks.length} blocks</span>
                     </div>
@@ -1556,7 +1632,7 @@ function App() {
                               {formatTime(block.start)}–{formatTime(block.end)} · {Math.round(block.bpm)} BPM · {block.keyCamelot}
                             </small>
                             <div className="block-card-actions">
-                              <button type="button" className="btn-ghost block-add" onClick={() => handleAddBlock(block)}>+ Add to mashup</button>
+                              <button type="button" className="btn-ghost block-add" onClick={() => handleAddBlock(block)}>+ Add to {activeDeck?.name ?? 'deck'}</button>
                               <button
                                 type="button"
                                 className={`block-audition ${auditioning ? 'active' : ''}`}
@@ -1575,118 +1651,239 @@ function App() {
                   <div className="block-arrangement">
                     <div className="block-section-head">
                       <div>
-                        <p className="panel-step">02 / Your arrangement</p>
-                        <h3 className="block-section-title">Section timeline · real-time playback</h3>
+                        <p className="panel-step">02 / Multi-deck arrangement</p>
+                        <h3 className="block-section-title">Parallel section timeline · real-time playback</h3>
                         <p className="block-section-help">
-                          {validBlockSequence.length
-                            ? `${validBlockSequence.length} block${validBlockSequence.length === 1 ? '' : 's'} · ${formatTime(blockLayout.totalDuration)} · original audio, original keys.`
+                          {totalBlockCount
+                            ? `${totalBlockCount} block${totalBlockCount === 1 ? '' : 's'} on ${validDecks.filter((deck) => deck.blocks.length).length} deck${validDecks.filter((deck) => deck.blocks.length).length === 1 ? '' : 's'} · ${formatTime(arrangement.totalDuration)} · original audio, original keys.`
                             : 'Add blocks above to start composing your mashup.'}
                         </p>
                       </div>
                       <div className="mashup-select-actions">
                         <button
                           type="button"
+                          className="btn-secondary"
+                          onClick={handleAddDeck}
+                          disabled={decks.length >= MAX_DECKS}
+                        >
+                          + Add deck
+                        </button>
+                        <button
+                          type="button"
                           className="btn-ghost"
                           onClick={() => {
                             stopBlockPlayback();
-                            setBlockSequence([]);
+                            setDecks((previous) => previous.map((deck) => ({ ...deck, blocks: [] })));
                             setBlockExportUrl(null);
                           }}
-                          disabled={!validBlockSequence.length}
+                          disabled={!totalBlockCount}
                         >
                           Clear timeline
                         </button>
                       </div>
                     </div>
 
-                    <div className="block-crossfade-row">
-                      <span className="field-label">Block joins</span>
+                    <div className="block-default-row">
+                      <span className="field-label">Default join for new blocks</span>
                       <div className="mini-pills">
-                        {CROSSFADE_OPTIONS.map((option) => (
+                        {JOIN_OPTIONS.map((option) => (
                           <button
                             key={option.id}
                             type="button"
-                            className={`mini-pill ${crossfadeId === option.id ? 'active' : ''}`}
+                            className={`mini-pill ${defaultJoin === option.id ? 'active' : ''}`}
                             title={option.desc}
-                            onClick={() => {
-                              stopBlockPlayback();
-                              setCrossfadeId(option.id);
-                            }}
+                            onClick={() => setDefaultJoin(option.id)}
                           >
                             {option.label}
                           </button>
                         ))}
                       </div>
-                      <span className="block-crossfade-help">{CROSSFADE_OPTIONS.find((option) => option.id === crossfadeId)?.desc}</span>
+                      <span className="block-crossfade-help">Each block can override this join below.</span>
                     </div>
 
-                    {validBlockSequence.length > 0 && (
-                      <>
-                        <div
-                          className="block-timeline"
-                          role="presentation"
-                          onClick={(event) => {
-                            const rect = event.currentTarget.getBoundingClientRect();
-                            const ratio = (event.clientX - rect.left) / Math.max(1, rect.width);
-                            handleSeekBlocks(Math.max(0, Math.min(1, ratio)) * blockLayout.totalDuration);
-                          }}
-                        >
-                          <div className="block-timeline-segments">
-                            {blockLayout.slots.map((slot, index) => {
-                              const left = blockLayout.totalDuration > 0
-                                ? slot.startAt / blockLayout.totalDuration * 100 : 0;
-                              const segEnd = index < blockLayout.slots.length - 1
-                                ? blockLayout.slots[index + 1].startAt
-                                : blockLayout.totalDuration;
-                              const pctWidth = blockLayout.totalDuration > 0
-                                ? ((segEnd - slot.startAt) / blockLayout.totalDuration) * 100 : 0;
-                              return (
-                                <div
-                                  key={slot.entry.instanceId}
-                                  className={`block-timeline-seg ${activeBlockIndex === index ? 'active' : ''}`}
-                                  style={{ left: `${left}%`, width: `${pctWidth}%`, background: slot.entry.block.color }}
-                                  title={`${index + 1}. ${slot.entry.block.label} · ${slot.entry.block.trackName} · ${formatTime(slot.startAt)}`}
-                                >
-                                  {pctWidth > 7 && <span>{slot.entry.block.label}</span>}
-                                </div>
-                              );
-                            })}
-                          </div>
-                          <div
-                            className="block-timeline-playhead"
-                            style={{ left: `${blockLayout.totalDuration > 0 ? Math.min(100, blockPlayhead / blockLayout.totalDuration * 100) : 0}%` }}
-                          />
-                        </div>
-
-                        <div className="sequence-list">
-                          {blockLayout.slots.map((slot, index) => (
-                            <div className={`sequence-row ${activeBlockIndex === index ? 'active' : ''}`} key={slot.entry.instanceId}>
-                              <span className="sequence-index">{index + 1}</span>
-                              <span className="legend-dot" style={{ background: slot.entry.block.color }} />
-                              <div className="sequence-info">
-                                <strong>{slot.entry.block.label} · {slot.entry.block.trackName}</strong>
-                                <small>
-                                  Source {formatTime(slot.entry.block.start)}–{formatTime(slot.entry.block.end)} · {formatTime(slot.entry.block.duration)} · plays at {formatTime(slot.startAt)}
-                                </small>
+                    {totalBlockCount > 0 && (
+                      <div
+                        className="block-timeline"
+                        role="presentation"
+                        onClick={(event) => {
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          const ratio = (event.clientX - rect.left) / Math.max(1, rect.width);
+                          handleSeekBlocks(Math.max(0, Math.min(1, ratio)) * arrangement.totalDuration);
+                        }}
+                      >
+                        <div className="block-timeline-lanes">
+                          {validDecks.filter((deck) => deck.blocks.length > 0).map((deck, laneIndex) => {
+                            const clips = arrangement.clips.filter((clip) => clip.deckId === deck.id);
+                            return (
+                              <div className="block-timeline-lane" key={deck.id}>
+                                <span className="block-lane-name">{deck.name}</span>
+                                {clips.map((clip) => {
+                                  const left = arrangement.totalDuration > 0
+                                    ? clip.startAt / arrangement.totalDuration * 100 : 0;
+                                  const width = arrangement.totalDuration > 0
+                                    ? (clip.endAt - clip.startAt) / arrangement.totalDuration * 100 : 0;
+                                  return (
+                                    <div
+                                      key={clip.entry.instanceId}
+                                      className="block-timeline-seg"
+                                      style={{ left: `${left}%`, width: `${width}%`, background: clip.entry.block.color, opacity: 0.35 + clip.entry.volume * 0.65 }}
+                                      title={`${deck.name} · ${clip.entry.block.label} · ${clip.entry.block.trackName} · ${formatTime(clip.startAt)}`}
+                                    >
+                                      {width > 7 && <span>{clip.entry.block.label}</span>}
+                                    </div>
+                                  );
+                                })}
+                                {laneIndex === 0 && <div className="block-timeline-lane-hint" />}
                               </div>
-                              <div className="sequence-actions">
-                                <button type="button" className="btn-ghost seq-btn" onClick={() => handleMoveBlock(index, -1)} disabled={index === 0} aria-label="Move block earlier">↑</button>
-                                <button type="button" className="btn-ghost seq-btn" onClick={() => handleMoveBlock(index, 1)} disabled={index === validBlockSequence.length - 1} aria-label="Move block later">↓</button>
-                                <button type="button" className="btn-ghost seq-btn" onClick={() => handleRemoveBlock(slot.entry.instanceId)} aria-label="Remove block">✕</button>
+                            );
+                          })}
+                        </div>
+                        <div
+                          className="block-timeline-playhead"
+                          style={{ left: `${arrangement.totalDuration > 0 ? Math.min(100, blockPlayhead / arrangement.totalDuration * 100) : 0}%` }}
+                        />
+                      </div>
+                    )}
+
+                    <div className="deck-grid">
+                      {validDecks.map((deck) => {
+                        const deckClips = arrangement.clips.filter((clip) => clip.deckId === deck.id);
+                        return (
+                          <div
+                            className={`deck-card ${activeDeck?.id === deck.id ? 'active' : ''}`}
+                            key={deck.id}
+                            onClick={() => setActiveDeckId(deck.id)}
+                          >
+                            <div className="deck-card-head">
+                              <div className="deck-title">
+                                <span className="deck-badge">{deck.name}</span>
+                                <small>{deck.blocks.length} block{deck.blocks.length === 1 ? '' : 's'}</small>
+                              </div>
+                              <div className="deck-head-actions">
+                                {deckClips.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost seq-btn"
+                                    title="Align this deck's start to where the other decks finish"
+                                    onClick={(event) => { event.stopPropagation(); handleAlignDeckToEnd(deck.id); }}
+                                  >
+                                    Chain
+                                  </button>
+                                )}
+                                {decks.length > 1 && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost seq-btn"
+                                    title="Remove deck"
+                                    onClick={(event) => { event.stopPropagation(); handleRemoveDeck(deck.id); }}
+                                  >
+                                    ✕
+                                  </button>
+                                )}
                               </div>
                             </div>
-                          ))}
-                        </div>
 
-                        {notableTransitions.length > 0 && (
-                          <div className="block-transitions" role="status">
-                            <strong>Harmonic &amp; tempo heads-up</strong>
-                            {notableTransitions.map((hint) => (
-                              <p key={hint.index}>Block {hint.index} → {hint.index + 1}: {hint.note}</p>
-                            ))}
+                            <div className="deck-offset-row">
+                              <label>
+                                Start at
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={900}
+                                  step={0.5}
+                                  value={deck.startAt}
+                                  onChange={(event) => handleSetDeckOffset(deck.id, Number(event.target.value))}
+                                />
+                                s
+                              </label>
+                              <span>0 s = plays together with other decks</span>
+                            </div>
+
+                            {deck.blocks.length === 0 ? (
+                              <p className="deck-empty">Select this deck and add section blocks above to layer it in.</p>
+                            ) : (
+                              <div className="sequence-list">
+                                {deck.blocks.map((entry, index) => {
+                                  const clip = deckClips.find((item) => item.entry.instanceId === entry.instanceId);
+                                  return (
+                                    <div
+                                      className={`sequence-row deck-block-row ${activeClip?.entry.instanceId === entry.instanceId ? 'active' : ''}`}
+                                      key={entry.instanceId}
+                                      style={{ '--block-color': entry.block.color } as React.CSSProperties}
+                                    >
+                                      <div className="sequence-info">
+                                        <div className="deck-block-title">
+                                          <span className="sequence-index">{index + 1}</span>
+                                          <span className="legend-dot" style={{ background: entry.block.color }} />
+                                          <strong>{entry.block.label} · {entry.block.trackName}</strong>
+                                        </div>
+                                        <small>
+                                          Source {formatTime(entry.block.start)}–{formatTime(entry.block.end)} · {formatTime(entry.block.duration)}
+                                          {clip ? ` · plays ${formatTime(clip.startAt)}–${formatTime(clip.endAt)}` : ''}
+                                        </small>
+                                        <div className="deck-block-controls">
+                                          <label className="deck-control" title="Join into this block from the previous block on this deck">
+                                            Join
+                                            <select
+                                              value={entry.join}
+                                              onChange={(event) => handleUpdateDeckBlock(deck.id, entry.instanceId, { join: event.target.value as JoinId })}
+                                            >
+                                              {JOIN_OPTIONS.map((option) => (
+                                                <option key={option.id} value={option.id}>{option.label}</option>
+                                              ))}
+                                            </select>
+                                          </label>
+                                          <label className="deck-control deck-volume" title={`Level: ${Math.round(entry.volume * 100)}%`}>
+                                            Volume
+                                            <input
+                                              type="range"
+                                              min={0}
+                                              max={1}
+                                              step={0.01}
+                                              value={entry.volume}
+                                              onChange={(event) => handleUpdateDeckBlock(deck.id, entry.instanceId, { volume: Number(event.target.value) })}
+                                            />
+                                            <span>{Math.round(entry.volume * 100)}%</span>
+                                          </label>
+                                          <label className="deck-control" title="Volume shape across this block">
+                                            Curve
+                                            <select
+                                              value={entry.curve}
+                                              onChange={(event) => handleUpdateDeckBlock(deck.id, entry.instanceId, { curve: event.target.value as VolumeCurve })}
+                                            >
+                                              {VOLUME_CURVES.map((curve) => (
+                                                <option key={curve.id} value={curve.id}>{curve.label}</option>
+                                              ))}
+                                            </select>
+                                          </label>
+                                        </div>
+                                      </div>
+                                      <div className="sequence-actions">
+                                        <button type="button" className="btn-ghost seq-btn" onClick={() => handleMoveDeckBlock(deck.id, index, -1)} disabled={index === 0} aria-label="Move block earlier">↑</button>
+                                        <button type="button" className="btn-ghost seq-btn" onClick={() => handleMoveDeckBlock(deck.id, index, 1)} disabled={index === deck.blocks.length - 1} aria-label="Move block later">↓</button>
+                                        <button type="button" className="btn-ghost seq-btn" onClick={() => handleRemoveDeckBlock(deck.id, entry.instanceId)} aria-label="Remove block">✕</button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        )}
+                        );
+                      })}
+                    </div>
 
+                    {arrangementHints.length > 0 && (
+                      <div className="block-transitions" role="status">
+                        <strong>Harmonic &amp; tempo heads-up</strong>
+                        {arrangementHints.slice(0, 12).map((hint, index) => (
+                          <p key={`${hint.label}-${index}`}>{hint.label}: {hint.note}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    {totalBlockCount > 0 && (
+                      <>
                         <div className="player block-player">
                           <button type="button" className="play-btn" onClick={() => void handleToggleBlockPlay()} aria-label={isBlockPlaying ? 'Pause' : 'Play'}>
                             {isBlockPlaying ? (
@@ -1699,21 +1896,21 @@ function App() {
                           <div className="player-body">
                             <div className="player-top">
                               <span className="player-title">
-                                Section mashup · {activeBlockIndex >= 0
-                                  ? `${validBlockSequence[activeBlockIndex].block.label} — ${validBlockSequence[activeBlockIndex].block.trackName}`
-                                  : 'Ready to play'}
+                                {activeClip
+                                  ? `${activeClip.entry.block.label} — ${activeClip.entry.block.trackName} · ${arrangement.clips.filter((clip) => clip.startAt <= blockPlayhead && clip.endAt > blockPlayhead).length} deck(s) playing`
+                                  : 'Section mashup · Ready to play'}
                               </span>
                               <span className="player-time">
-                                {formatTime(blockPlayhead)} <span className="player-time-dim">/ {formatTime(blockLayout.totalDuration)}</span>
+                                {formatTime(blockPlayhead)} <span className="player-time-dim">/ {formatTime(arrangement.totalDuration)}</span>
                               </span>
                             </div>
                             <input
                               type="range"
                               className="range range-seek"
                               min={0}
-                              max={blockLayout.totalDuration || 0}
+                              max={arrangement.totalDuration || 0}
                               step={0.1}
-                              value={Math.min(blockPlayhead, blockLayout.totalDuration || 0)}
+                              value={Math.min(blockPlayhead, arrangement.totalDuration || 0)}
                               onChange={(e) => handleSeekBlocks(Number(e.target.value))}
                             />
                           </div>
@@ -1736,7 +1933,7 @@ function App() {
                           {blockExportUrl && (
                             <button type="button" className="btn-ghost" onClick={downloadBlockMashup}>Download MP3</button>
                           )}
-                          <span>Live playback starts instantly from your original audio; export renders the exact same blocks offline.</span>
+                          <span>Live playback starts instantly from your original audio; export renders the exact same decks offline.</span>
                         </div>
                       </>
                     )}

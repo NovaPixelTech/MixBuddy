@@ -18,37 +18,68 @@ export type SectionBlock = {
   color: string;
 };
 
-/** An instance of a block in the user's arrangement (blocks can repeat). */
-export type SequenceEntry = {
-  instanceId: string;
-  block: SectionBlock;
-};
-
-export type BlockSlot = {
-  entry: SequenceEntry;
-  startAt: number; // position in the arrangement timeline
-  endAt: number; // startAt + block duration (before any following overlap)
-  fadeIn: number;
-  fadeOut: number;
-};
-
-export type BlockTransition = {
-  index: number; // transition into sequence[index]
-  compatible: boolean;
-  bpmDeltaPercent: number;
-  note: string;
-};
-
-export const CROSSFADE_OPTIONS = [
+export const JOIN_OPTIONS = [
   { id: 'cut', label: 'Hard cut', seconds: 0, desc: 'Exact whole sections, no overlap' },
   { id: 'short', label: 'Short blend', seconds: 0.25, desc: '0.25 s equal-power crossfade' },
   { id: 'smooth', label: 'Smooth blend', seconds: 0.6, desc: '0.6 s equal-power crossfade' },
 ] as const;
 
-export type CrossfadeId = (typeof CROSSFADE_OPTIONS)[number]['id'];
+export type JoinId = (typeof JOIN_OPTIONS)[number]['id'];
 
-export function crossfadeSecondsFor(id: CrossfadeId): number {
-  return CROSSFADE_OPTIONS.find((option) => option.id === id)?.seconds ?? 0;
+export const VOLUME_CURVES = [
+  { id: 'flat', label: 'Flat', desc: 'Steady level' },
+  { id: 'fade-in', label: 'Fade in', desc: 'Rises into the block' },
+  { id: 'fade-out', label: 'Fade out', desc: 'Eases out of the block' },
+  { id: 'swell', label: 'Swell', desc: 'Fades in and out' },
+] as const;
+
+export type VolumeCurve = (typeof VOLUME_CURVES)[number]['id'];
+
+/** A block instance placed on one deck, with its own join, level and curve. */
+export type DeckBlock = {
+  instanceId: string;
+  block: SectionBlock;
+  join: JoinId;
+  volume: number; // 0..1
+  curve: VolumeCurve;
+};
+
+/** One independent deck/lane of whole-section blocks, running in parallel. */
+export type MashupDeck = {
+  id: string;
+  name: string;
+  startAt: number; // offset into the arrangement timeline
+  blocks: DeckBlock[];
+};
+
+export type ScheduledClip = {
+  entry: DeckBlock;
+  deckId: string;
+  startAt: number; // absolute arrangement time
+  endAt: number;
+  fadeIn: number; // equal-power join fade at the start
+  fadeOut: number; // equal-power join fade at the end
+  curveSeconds: number; // length of the volume curve at start/end
+};
+
+export type ArrangementHint = {
+  kind: 'join' | 'overlap';
+  label: string;
+  note: string;
+};
+
+export const MAX_DECKS = 4;
+
+export function joinSecondsFor(id: JoinId): number {
+  return JOIN_OPTIONS.find((option) => option.id === id)?.seconds ?? 0;
+}
+
+export function makeDeck(id: string, name: string): MashupDeck {
+  return { id, name, startAt: 0, blocks: [] };
+}
+
+export function makeDeckBlock(block: SectionBlock, join: JoinId = 'short'): DeckBlock {
+  return { instanceId: uid(), block, join, volume: 0.9, curve: 'flat' };
 }
 
 const MIN_SECTION_SECONDS = 2;
@@ -85,105 +116,153 @@ export function buildSectionBlocks(tracks: Track[]): SectionBlock[] {
   return blocks;
 }
 
-export function makeSequenceEntry(block: SectionBlock): SequenceEntry {
-  return { instanceId: uid(), block };
-}
-
-/** Lays blocks end to end on one timeline, with symmetric equal-power overlap
- *  at block boundaries when a crossfade is selected. */
-export function layoutBlocks(sequence: SequenceEntry[], crossfadeSeconds: number): {
-  slots: BlockSlot[];
+/** Lays out every deck on a shared timeline. A block's `join` sets its overlap
+ *  with the previous block on the same deck (or its entry fade-in if it is the
+ *  first block on that deck). Decks run in parallel from their `startAt`. */
+export function layoutDecks(decks: MashupDeck[]): {
+  clips: ScheduledClip[];
   totalDuration: number;
 } {
-  const overlaps = sequence.slice(0, -1).map((entry, i) => Math.min(
-    crossfadeSeconds,
-    entry.block.duration * 0.4,
-    sequence[i + 1].block.duration * 0.4,
-  ));
-  let cursor = 0;
-  const slots: BlockSlot[] = sequence.map((entry, i) => {
-    const fadeIn = i > 0 ? overlaps[i - 1] : 0;
-    const fadeOut = i < sequence.length - 1 ? overlaps[i] : 0;
-    const startAt = cursor;
-    const endAt = startAt + entry.block.duration;
-    cursor = endAt - fadeOut;
-    return { entry, startAt, endAt, fadeIn, fadeOut };
-  });
-  return { slots, totalDuration: Math.max(0, cursor) };
+  const clips: ScheduledClip[] = [];
+  for (const deck of decks) {
+    const blocks = deck.blocks;
+    if (!blocks.length) continue;
+    const overlaps = blocks.slice(1).map((entry, i) => Math.min(
+      joinSecondsFor(entry.join),
+      blocks[i].block.duration * 0.4,
+      entry.block.duration * 0.4,
+    ));
+    let cursor = Math.max(0, deck.startAt);
+    blocks.forEach((entry, i) => {
+      const fadeIn = i === 0
+        ? Math.min(joinSecondsFor(entry.join), entry.block.duration * 0.4)
+        : overlaps[i - 1];
+      const fadeOut = i < blocks.length - 1 ? overlaps[i] : 0;
+      const startAt = cursor;
+      const endAt = startAt + entry.block.duration;
+      clips.push({
+        entry,
+        deckId: deck.id,
+        startAt,
+        endAt,
+        fadeIn,
+        fadeOut,
+        curveSeconds: Math.min(2.5, entry.block.duration * 0.4),
+      });
+      cursor = endAt - fadeOut;
+    });
+  }
+  const totalDuration = clips.reduce((max, clip) => Math.max(max, clip.endAt), 0);
+  return { clips, totalDuration };
 }
 
-/** Equal-power amplitude at a point in a block's playback window. */
-function slotGain(slot: BlockSlot, time: number): number {
-  const inFactor = slot.fadeIn > 0
-    ? Math.sin(Math.max(0, Math.min(1, (time - slot.startAt) / slot.fadeIn)) * Math.PI / 2)
-    : 1;
-  const outFactor = slot.fadeOut > 0
-    ? Math.sin(Math.max(0, Math.min(1, (slot.endAt - time) / slot.fadeOut)) * Math.PI / 2)
-    : 1;
-  return inFactor * outFactor;
+function equalPowerRamp(ratio: number): number {
+  return Math.sin(Math.max(0, Math.min(1, ratio)) * Math.PI / 2);
 }
 
-/** Schedules an equal-power envelope from `fromTimeline` (mapped to `when` in
- *  AudioContext time) to the end of the slot. Works for both live and offline
- *  contexts, including seeking into the middle of a crossfade. */
-export function scheduleBlockEnvelope(
+/** Combined gain from the block's level, its join fades and its volume curve. */
+function clipGain(clip: ScheduledClip, time: number): number {
+  const joinIn = clip.fadeIn > 0
+    ? equalPowerRamp((time - clip.startAt) / clip.fadeIn) : 1;
+  const joinOut = clip.fadeOut > 0
+    ? equalPowerRamp((clip.endAt - time) / clip.fadeOut) : 1;
+  const curve = clip.entry.curve;
+  const length = clip.curveSeconds;
+  let shape = 1;
+  if (length > 0 && (curve === 'fade-in' || curve === 'swell')) {
+    shape *= equalPowerRamp((time - clip.startAt) / length);
+  }
+  if (length > 0 && (curve === 'fade-out' || curve === 'swell')) {
+    shape *= equalPowerRamp((clip.endAt - time) / length);
+  }
+  return clip.entry.volume * joinIn * joinOut * shape;
+}
+
+/** Schedules the level/curve/join envelope from `fromTimeline` (mapped to
+ *  `when` in AudioContext time) to the clip's end. Works for live and offline
+ *  contexts, including seeking into the middle of a fade. */
+export function scheduleClipEnvelope(
   param: AudioParam,
   when: number,
-  slot: BlockSlot,
+  clip: ScheduledClip,
   fromTimeline: number,
 ): void {
-  const begin = Math.max(slot.startAt, fromTimeline);
-  const end = slot.endAt;
+  const begin = Math.max(clip.startAt, fromTimeline);
+  const end = clip.endAt;
   if (end - begin < 0.005) return;
 
   const points = new Set<number>([begin, end]);
-  const fadeInEnd = slot.startAt + slot.fadeIn;
-  const fadeOutStart = slot.endAt - slot.fadeOut;
+  const fadeInEnd = clip.startAt + clip.fadeIn;
+  const fadeOutStart = clip.endAt - clip.fadeOut;
+  const curveInEnd = clip.startAt + clip.curveSeconds;
+  const curveOutStart = clip.endAt - clip.curveSeconds;
   const breakpoints = [
-    slot.startAt,
-    slot.startAt + slot.fadeIn / 2,
+    clip.startAt,
+    clip.startAt + clip.fadeIn / 2,
     fadeInEnd,
+    clip.startAt + clip.curveSeconds / 2,
+    curveInEnd,
+    curveOutStart,
     fadeOutStart,
-    fadeOutStart + slot.fadeOut / 2,
-    slot.endAt,
+    fadeOutStart + clip.fadeOut / 2,
+    clip.endAt - clip.curveSeconds / 2,
+    clip.endAt,
   ];
   for (const point of breakpoints) {
     if (point > begin && point < end) points.add(point);
   }
   const times = [...points].sort((a, b) => a - b);
   times.forEach((time, index) => {
-    const value = slotGain(slot, time);
+    const value = clipGain(clip, time);
     const at = when + (time - begin);
     if (index === 0) param.setValueAtTime(value, at);
     else param.linearRampToValueAtTime(value, at);
   });
 }
 
-/** Harmonic and tempo hints between adjacent blocks. Keys are never changed. */
-export function inspectBlockTransitions(
-  sequence: SequenceEntry[],
+/** Flags incompatible keys or large tempo jumps between adjacent blocks on a
+ *  deck and between blocks playing simultaneously on different decks. */
+export function inspectArrangementHints(
+  decks: MashupDeck[],
   keysById: Map<string, MusicalKey>,
   bpmsById: Map<string, number>,
-): BlockTransition[] {
-  const transitions: BlockTransition[] = [];
-  for (let i = 1; i < sequence.length; i++) {
-    const previous = sequence[i - 1].block;
-    const next = sequence[i].block;
-    const a = keysById.get(previous.trackId);
-    const b = keysById.get(next.trackId);
-    const compatible = a && b ? areKeysCompatible(a, b) : true;
-    const aBpm = bpmsById.get(previous.trackId) || previous.bpm;
-    const bBpm = bpmsById.get(next.trackId) || next.bpm;
-    const bpmDeltaPercent = aBpm && bBpm
-      ? Math.abs(aBpm - bBpm) / Math.max(aBpm, bBpm) * 100
-      : 0;
-    let note = `${previous.keyCamelot} → ${next.keyCamelot} · ${formatTime(previous.end)} → ${formatTime(next.start)}`;
+): ArrangementHint[] {
+  const hints: ArrangementHint[] = [];
+  const check = (kind: ArrangementHint['kind'], label: string, a: SectionBlock, b: SectionBlock) => {
+    const keyA = keysById.get(a.trackId);
+    const keyB = keysById.get(b.trackId);
+    const compatible = keyA && keyB ? areKeysCompatible(keyA, keyB) : true;
+    const bpmA = bpmsById.get(a.trackId) || a.bpm;
+    const bpmB = bpmsById.get(b.trackId) || b.bpm;
+    const delta = bpmA && bpmB ? Math.abs(bpmA - bpmB) / Math.max(bpmA, bpmB) * 100 : 0;
     if (!compatible) {
-      note = `Key jump ${previous.keyCamelot} → ${next.keyCamelot} — try a Camelot-compatible block here`;
-    } else if (bpmDeltaPercent > 8) {
-      note = `Tempo jump ${Math.round(aBpm)} → ${Math.round(bBpm)} BPM (${bpmDeltaPercent.toFixed(0)}%) — original speeds, no time-stretch`;
+      hints.push({ kind, label, note: `Key jump ${a.keyCamelot} → ${b.keyCamelot} — try a Camelot-compatible block` });
     }
-    transitions.push({ index: i, compatible, bpmDeltaPercent, note });
+    if (delta > 8) {
+      hints.push({ kind, label, note: `Tempo jump ${Math.round(bpmA)} → ${Math.round(bpmB)} BPM (${delta.toFixed(0)}%) — original speeds, no time-stretch` });
+    }
+  };
+
+  for (const deck of decks) {
+    for (let i = 1; i < deck.blocks.length; i++) {
+      check('join', `${deck.name} · block ${i} → ${i + 1}`, deck.blocks[i - 1].block, deck.blocks[i].block);
+    }
   }
-  return transitions;
+
+  const { clips } = layoutDecks(decks);
+  const seen = new Set<string>();
+  for (let i = 0; i < clips.length; i++) {
+    for (let j = i + 1; j < clips.length; j++) {
+      const a = clips[i];
+      const b = clips[j];
+      if (a.deckId === b.deckId) continue;
+      const overlap = Math.min(a.endAt, b.endAt) - Math.max(a.startAt, b.startAt);
+      if (overlap < 0.5) continue;
+      const key = `${a.deckId}:${b.deckId}:${Math.round(Math.max(a.startAt, b.startAt) / 5)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      check('overlap', `Simultaneous at ${formatTime(Math.max(a.startAt, b.startAt))}`, a.entry.block, b.entry.block);
+    }
+  }
+  return hints;
 }

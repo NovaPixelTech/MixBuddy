@@ -1,12 +1,14 @@
 import { audioBufferToMp3 } from './audio';
 import {
-  layoutBlocks,
-  scheduleBlockEnvelope,
-  type SequenceEntry,
+  layoutDecks,
+  scheduleClipEnvelope,
+  type MashupDeck,
+  type ScheduledClip,
 } from './sectionBlocks';
 
-/** Plays whole LinkSeg section blocks from the original AudioBuffers in real
- *  time — no offline render wait, no stem separation, no pitch or tempo change. */
+/** Plays whole LinkSeg section blocks from every deck's original AudioBuffers
+ *  in real time — no offline render wait, no stem separation, no pitch or tempo
+ *  change. Individual block levels, curves and joins are applied as scheduled. */
 export class SectionBlockPlayer {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
@@ -57,24 +59,37 @@ export class SectionBlockPlayer {
     return Math.min(this.totalDuration, this.startTimeline + Math.max(0, this.ctx.currentTime - this.startCtxTime));
   }
 
-  setVolume(volume: number): void {
-    this.volume = Math.max(0, Math.min(1, volume));
-    if (this.master && this.ctx) {
-      this.master.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.02);
-    }
+  private scheduleClip(
+    ctx: BaseAudioContext,
+    destination: AudioNode,
+    clip: ScheduledClip,
+    buffer: AudioBuffer,
+    when: number,
+    begin: number,
+  ): void {
+    const sourceOffset = clip.entry.block.start + (begin - clip.startAt);
+    const audibleDuration = Math.min(clip.endAt - begin, buffer.duration - sourceOffset);
+    if (audibleDuration <= 0.01) return;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    const gain = ctx.createGain();
+    source.connect(gain);
+    gain.connect(destination);
+    scheduleClipEnvelope(gain.gain, when, clip, begin);
+    source.start(when, sourceOffset, audibleDuration);
+    this.nodes.push({ source, gain });
   }
 
-  /** Schedules the arrangement from `fromTimeline` seconds into the timeline. */
+  /** Schedules all decks from `fromTimeline` seconds into the arrangement. */
   play(
-    sequence: SequenceEntry[],
+    decks: MashupDeck[],
     buffersById: Map<string, AudioBuffer>,
-    crossfadeSeconds: number,
     fromTimeline = 0,
   ): boolean {
     this.stopSources();
-    const layout = layoutBlocks(sequence, crossfadeSeconds);
+    const layout = layoutDecks(decks);
     this.totalDuration = layout.totalDuration;
-    if (!layout.slots.length || this.totalDuration <= 0) {
+    if (!layout.clips.length || this.totalDuration <= 0) {
       this.startTimeline = 0;
       return false;
     }
@@ -85,24 +100,13 @@ export class SectionBlockPlayer {
     const startCtx = ctx.currentTime + 0.025;
     const master = this.master!;
 
-    for (const slot of layout.slots) {
-      if (slot.endAt <= playFrom) continue;
-      const buffer = buffersById.get(slot.entry.block.trackId);
+    for (const clip of layout.clips) {
+      if (clip.endAt <= playFrom) continue;
+      const buffer = buffersById.get(clip.entry.block.trackId);
       if (!buffer) continue;
-      const begin = Math.max(slot.startAt, playFrom);
-      const sourceOffset = slot.entry.block.start + (begin - slot.startAt);
-      const audibleDuration = Math.min(slot.endAt - begin, buffer.duration - sourceOffset);
-      if (audibleDuration <= 0.01) continue;
-
+      const begin = Math.max(clip.startAt, playFrom);
       const when = startCtx + (begin - playFrom);
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      const gain = ctx.createGain();
-      source.connect(gain);
-      gain.connect(master);
-      scheduleBlockEnvelope(gain.gain, when, slot, begin);
-      source.start(when, sourceOffset, audibleDuration);
-      this.nodes.push({ source, gain });
+      this.scheduleClip(ctx, master, clip, buffer, when, begin);
     }
 
     this.playing = true;
@@ -209,18 +213,17 @@ export class SectionBlockPlayer {
   }
 }
 
-/** Renders the exact same section arrangement to a 256 kbps MP3 for download. */
+/** Renders the exact same multi-deck arrangement to a 256 kbps MP3. */
 export async function renderSectionArrangementMp3(
-  sequence: SequenceEntry[],
+  decks: MashupDeck[],
   buffersById: Map<string, AudioBuffer>,
-  crossfadeSeconds: number,
   onProgress?: (progress: number) => void,
 ): Promise<Blob> {
-  const layout = layoutBlocks(sequence, crossfadeSeconds);
-  if (!layout.slots.length || layout.totalDuration <= 0) {
+  const layout = layoutDecks(decks);
+  if (!layout.clips.length || layout.totalDuration <= 0) {
     throw new Error('Add at least one section block first.');
   }
-  const firstBuffer = buffersById.get(sequence[0].block.trackId);
+  const firstBuffer = buffersById.get(layout.clips[0].entry.block.trackId);
   if (!firstBuffer) throw new Error('The source audio for this arrangement is unavailable.');
   const sampleRate = firstBuffer.sampleRate;
   const offline = new OfflineAudioContext(2, Math.ceil(layout.totalDuration * sampleRate), sampleRate);
@@ -235,18 +238,17 @@ export async function renderSectionArrangementMp3(
   master.connect(limiter);
   limiter.connect(offline.destination);
 
-  for (const slot of layout.slots) {
-    const buffer = buffersById.get(slot.entry.block.trackId);
+  for (const clip of layout.clips) {
+    const buffer = buffersById.get(clip.entry.block.trackId);
     if (!buffer) continue;
     const source = offline.createBufferSource();
     source.buffer = buffer;
     const gain = offline.createGain();
     source.connect(gain);
     gain.connect(master);
-    const when = slot.startAt;
-    scheduleBlockEnvelope(gain.gain, when, slot, slot.startAt);
-    const duration = Math.min(slot.endAt - slot.startAt, buffer.duration - slot.entry.block.start);
-    if (duration > 0.01) source.start(when, slot.entry.block.start, duration);
+    scheduleClipEnvelope(gain.gain, clip.startAt, clip, clip.startAt);
+    const duration = Math.min(clip.endAt - clip.startAt, buffer.duration - clip.entry.block.start);
+    if (duration > 0.01) source.start(clip.startAt, clip.entry.block.start, duration);
   }
 
   onProgress?.(0.05);
