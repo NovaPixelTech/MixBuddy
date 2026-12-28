@@ -31,17 +31,51 @@ export const VOLUME_CURVES = [
   { id: 'fade-in', label: 'Fade in', desc: 'Rises into the block' },
   { id: 'fade-out', label: 'Fade out', desc: 'Eases out of the block' },
   { id: 'swell', label: 'Swell', desc: 'Fades in and out' },
+  { id: 'custom', label: 'Custom', desc: 'Hand-drawn live volume curve' },
 ] as const;
 
 export type VolumeCurve = (typeof VOLUME_CURVES)[number]['id'];
 
-/** A block instance placed on one deck, with its own join, level and curve. */
+/** Resolution of each block's drawable volume envelope. */
+export const ENVELOPE_POINTS = 21;
+export const DEFAULT_LEVEL = 0.9;
+
+function equalPowerRamp(ratio: number): number {
+  return Math.sin(Math.max(0, Math.min(1, ratio)) * Math.PI / 2);
+}
+
+/** Builds the 0..1 gain envelope for a named curve preset. */
+export function makeEnvelope(curve: VolumeCurve, level = DEFAULT_LEVEL): number[] {
+  return Array.from({ length: ENVELOPE_POINTS }, (_, i) => {
+    const ratio = i / (ENVELOPE_POINTS - 1);
+    let shape = 1;
+    if (curve === 'fade-in') shape = equalPowerRamp(ratio);
+    else if (curve === 'fade-out') shape = equalPowerRamp(1 - ratio);
+    else if (curve === 'swell') shape = equalPowerRamp(Math.min(ratio * 2, (1 - ratio) * 2));
+    return Math.round(level * shape * 1000) / 1000;
+  });
+}
+
+/** Linear interpolation of an envelope at 0..1 through the block. */
+export function sampleEnvelope(envelope: number[] | undefined, ratio: number): number {
+  if (!envelope?.length) return DEFAULT_LEVEL;
+  const clamped = Math.max(0, Math.min(1, ratio));
+  const pos = clamped * (envelope.length - 1);
+  const low = Math.floor(pos);
+  const high = Math.min(envelope.length - 1, low + 1);
+  const frac = pos - low;
+  return envelope[low] * (1 - frac) + envelope[high] * frac;
+}
+
+/** A block instance placed on one deck, with its own join, volume curve and
+ *  optional explicit timeline start (set by dragging on the timeline). */
 export type DeckBlock = {
   instanceId: string;
   block: SectionBlock;
   join: JoinId;
-  volume: number; // 0..1
+  envelope: number[]; // 0..1 gain at evenly spaced points through the block
   curve: VolumeCurve;
+  startAt?: number; // explicit timeline start when arranged by drag
 };
 
 /** One independent deck/lane of whole-section blocks, running in parallel. */
@@ -61,7 +95,6 @@ export type ScheduledClip = {
   stretchFactor: number; // beatmapped duration / original duration
   fadeIn: number; // equal-power join fade at the start
   fadeOut: number; // equal-power join fade at the end
-  curveSeconds: number; // length of the volume curve at start/end
 };
 
 export type ArrangementHint = {
@@ -81,7 +114,7 @@ export function makeDeck(id: string, name: string): MashupDeck {
 }
 
 export function makeDeckBlock(block: SectionBlock, join: JoinId = 'short'): DeckBlock {
-  return { instanceId: uid(), block, join, volume: 0.9, curve: 'flat' };
+  return { instanceId: uid(), block, join, envelope: makeEnvelope('flat'), curve: 'flat' };
 }
 
 const MIN_SECTION_SECONDS = 2;
@@ -121,7 +154,8 @@ export function buildSectionBlocks(tracks: Track[]): SectionBlock[] {
 /** Lays out every deck on a shared timeline. Blocks are beatmapped to
  *  `targetBpm` (pitch-preserving) when supplied; a block's `join` sets its
  *  overlap with the previous block on the same deck (or its entry fade-in if
- *  it is the first block on that deck). Decks run in parallel from `startAt`. */
+ *  it is the first block on that deck). A block with an explicit `startAt`
+ *  (placed by dragging) overrides the sequential cursor. */
 export function layoutDecks(decks: MashupDeck[], targetBpm: number | null = null): {
   clips: ScheduledClip[];
   totalDuration: number;
@@ -133,20 +167,29 @@ export function layoutDecks(decks: MashupDeck[], targetBpm: number | null = null
     const blocks = deck.blocks;
     if (!blocks.length) continue;
     const durations = blocks.map((entry) => entry.block.duration * factorFor(entry.block));
-    const overlaps = blocks.slice(1).map((entry, i) => Math.min(
+    const desiredOverlaps = blocks.slice(1).map((entry, i) => Math.min(
       joinSecondsFor(entry.join),
       durations[i] * 0.4,
       durations[i + 1] * 0.4,
     ));
+    const placed: Array<{ startAt: number; endAt: number }> = [];
     let cursor = Math.max(0, deck.startAt);
     blocks.forEach((entry, i) => {
+      const startAt = entry.startAt !== undefined ? Math.max(0, entry.startAt) : cursor;
+      const endAt = startAt + durations[i];
+      placed.push({ startAt, endAt });
+      cursor = endAt - (desiredOverlaps[i] ?? 0);
+    });
+    const actualOverlaps = placed.slice(0, -1).map((current, i) => {
+      const next = placed[i + 1];
+      return Math.min(
+        desiredOverlaps[i] ?? 0,
+        Math.max(0, Math.min(current.endAt, next.endAt) - Math.max(current.startAt, next.startAt)),
+      );
+    });
+    blocks.forEach((entry, i) => {
       const duration = durations[i];
-      const fadeIn = i === 0
-        ? Math.min(joinSecondsFor(entry.join), duration * 0.4)
-        : overlaps[i - 1];
-      const fadeOut = i < blocks.length - 1 ? overlaps[i] : 0;
-      const startAt = cursor;
-      const endAt = startAt + duration;
+      const { startAt, endAt } = placed[i];
       clips.push({
         entry,
         deckId: deck.id,
@@ -154,37 +197,25 @@ export function layoutDecks(decks: MashupDeck[], targetBpm: number | null = null
         endAt,
         duration,
         stretchFactor: factorFor(entry.block),
-        fadeIn,
-        fadeOut,
-        curveSeconds: Math.min(2.5, duration * 0.4),
+        fadeIn: i === 0
+          ? Math.min(joinSecondsFor(entry.join), duration * 0.4)
+          : actualOverlaps[i - 1],
+        fadeOut: actualOverlaps[i] ?? 0,
       });
-      cursor = endAt - fadeOut;
     });
   }
   const totalDuration = clips.reduce((max, clip) => Math.max(max, clip.endAt), 0);
   return { clips, totalDuration };
 }
 
-function equalPowerRamp(ratio: number): number {
-  return Math.sin(Math.max(0, Math.min(1, ratio)) * Math.PI / 2);
-}
-
-/** Combined gain from the block's level, its join fades and its volume curve. */
-function clipGain(clip: ScheduledClip, time: number): number {
+/** Combined gain from the block's editable volume envelope and its join fades. */
+export function clipGain(clip: ScheduledClip, time: number): number {
   const joinIn = clip.fadeIn > 0
     ? equalPowerRamp((time - clip.startAt) / clip.fadeIn) : 1;
   const joinOut = clip.fadeOut > 0
     ? equalPowerRamp((clip.endAt - time) / clip.fadeOut) : 1;
-  const curve = clip.entry.curve;
-  const length = clip.curveSeconds;
-  let shape = 1;
-  if (length > 0 && (curve === 'fade-in' || curve === 'swell')) {
-    shape *= equalPowerRamp((time - clip.startAt) / length);
-  }
-  if (length > 0 && (curve === 'fade-out' || curve === 'swell')) {
-    shape *= equalPowerRamp((clip.endAt - time) / length);
-  }
-  return clip.entry.volume * joinIn * joinOut * shape;
+  return sampleEnvelope(clip.entry.envelope, (time - clip.startAt) / Math.max(0.001, clip.duration))
+    * joinIn * joinOut;
 }
 
 /** Schedules the level/curve/join envelope from `fromTimeline` (mapped to
@@ -203,22 +234,23 @@ export function scheduleClipEnvelope(
   const points = new Set<number>([begin, end]);
   const fadeInEnd = clip.startAt + clip.fadeIn;
   const fadeOutStart = clip.endAt - clip.fadeOut;
-  const curveInEnd = clip.startAt + clip.curveSeconds;
-  const curveOutStart = clip.endAt - clip.curveSeconds;
   const breakpoints = [
     clip.startAt,
     clip.startAt + clip.fadeIn / 2,
     fadeInEnd,
-    clip.startAt + clip.curveSeconds / 2,
-    curveInEnd,
-    curveOutStart,
     fadeOutStart,
     fadeOutStart + clip.fadeOut / 2,
-    clip.endAt - clip.curveSeconds / 2,
     clip.endAt,
   ];
   for (const point of breakpoints) {
     if (point > begin && point < end) points.add(point);
+  }
+  const envelope = clip.entry.envelope;
+  if (envelope?.length > 1) {
+    for (let i = 0; i < envelope.length; i++) {
+      const point = clip.startAt + (i / (envelope.length - 1)) * clip.duration;
+      if (point > begin && point < end) points.add(point);
+    }
   }
   const times = [...points].sort((a, b) => a - b);
   times.forEach((time, index) => {

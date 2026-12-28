@@ -1,5 +1,6 @@
 import { audioBufferToMp3 } from './audio';
 import {
+  clipGain,
   layoutDecks,
   scheduleClipEnvelope,
   type MashupDeck,
@@ -7,14 +8,19 @@ import {
 } from './sectionBlocks';
 import type { PreparedSection } from './timeStretch';
 
-/** Plays whole LinkSeg section blocks from every deck's original (beatmapped)
- *  AudioBuffers in real time — no offline render wait, no stem separation and
- *  no key change. Individual block levels, curves and joins are applied as
- *  scheduled. */
+type LiveNode = {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  clip: ScheduledClip;
+};
+
+/** Plays whole LinkSeg section blocks from every deck's beatmapped AudioBuffers
+ *  in real time — no offline render wait, no stem separation and no key change.
+ *  Volume envelopes and timeline positions can be reshaped live while playing. */
 export class SectionBlockPlayer {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
-  private nodes: Array<{ source: AudioBufferSourceNode; gain: GainNode }> = [];
+  private nodes: LiveNode[] = [];
   private previewSource: { source: AudioBufferSourceNode; gain: GainNode } | null = null;
   private endTimer: number | null = null;
   private totalDuration = 0;
@@ -80,7 +86,36 @@ export class SectionBlockPlayer {
     gain.connect(destination);
     scheduleClipEnvelope(gain.gain, when, clip, begin);
     source.start(when, sourceOffset, audibleDuration);
-    this.nodes.push({ source, gain });
+    this.nodes.push({ source, gain, clip });
+  }
+
+  private scheduleLayout(
+    ctx: AudioContext,
+    layout: ReturnType<typeof layoutDecks>,
+    preparedById: Map<string, PreparedSection>,
+    playFrom: number,
+    startCtx: number,
+  ): void {
+    const master = this.master!;
+    for (const clip of layout.clips) {
+      if (clip.endAt <= playFrom) continue;
+      const prepared = preparedById.get(clip.entry.block.id);
+      if (!prepared) continue;
+      const begin = Math.max(clip.startAt, playFrom);
+      const when = startCtx + (begin - playFrom);
+      this.scheduleClip(ctx, master, clip, prepared, when, begin);
+    }
+    this.startCtxTime = startCtx;
+    this.startTimeline = playFrom;
+    const remainingMs = (this.totalDuration - playFrom) * 1000 + 90;
+    if (this.endTimer !== null) window.clearTimeout(this.endTimer);
+    this.endTimer = window.setTimeout(() => {
+      if (!this.playing) return;
+      this.playing = false;
+      this.startTimeline = this.totalDuration;
+      this.nodes = [];
+      this.onEnded?.();
+    }, remainingMs);
   }
 
   /** Schedules all decks from `fromTimeline` seconds into the arrangement. */
@@ -101,30 +136,54 @@ export class SectionBlockPlayer {
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') void ctx.resume();
     const playFrom = Math.max(0, Math.min(fromTimeline, Math.max(0, this.totalDuration - 0.02)));
-    const startCtx = ctx.currentTime + 0.025;
-    const master = this.master!;
-
-    for (const clip of layout.clips) {
-      if (clip.endAt <= playFrom) continue;
-      const prepared = preparedById.get(clip.entry.block.id);
-      if (!prepared) continue;
-      const begin = Math.max(clip.startAt, playFrom);
-      const when = startCtx + (begin - playFrom);
-      this.scheduleClip(ctx, master, clip, prepared, when, begin);
-    }
-
+    this.scheduleLayout(ctx, layout, preparedById, playFrom, ctx.currentTime + 0.025);
     this.playing = true;
-    this.startCtxTime = startCtx;
-    this.startTimeline = playFrom;
-    const remainingMs = (this.totalDuration - playFrom) * 1000 + 90;
-    this.endTimer = window.setTimeout(() => {
-      if (!this.playing) return;
-      this.playing = false;
-      this.startTimeline = this.totalDuration;
-      this.nodes = [];
-      this.onEnded?.();
-    }, remainingMs);
     return true;
+  }
+
+  /** Reshapes volume envelopes on active clips without restarting playback. */
+  updateEnvelopes(decks: MashupDeck[], targetBpm: number | null = null): void {
+    if (!this.playing || !this.ctx) return;
+    const layout = layoutDecks(decks, targetBpm);
+    this.totalDuration = layout.totalDuration;
+    const byInstance = new Map(layout.clips.map((clip) => [clip.entry.instanceId, clip]));
+    const timeline = this.currentTime;
+    const now = this.ctx.currentTime;
+    const anchor = now + 0.015;
+
+    for (const node of this.nodes) {
+      const clip = byInstance.get(node.clip.entry.instanceId);
+      if (!clip || clip.endAt <= timeline) continue;
+      const oldGain = clipGain(node.clip, timeline);
+      const param = node.gain.gain;
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(oldGain, now);
+      param.linearRampToValueAtTime(clipGain(clip, timeline + 0.015), anchor);
+      scheduleClipEnvelope(param, anchor, clip, timeline + 0.015);
+      node.clip = clip;
+    }
+  }
+
+  /** Re-schedules all clips from the current playhead after a timeline drag,
+   *  keeping playback running continuously at the same position. */
+  reschedule(
+    decks: MashupDeck[],
+    preparedById: Map<string, PreparedSection>,
+    targetBpm: number | null = null,
+  ): void {
+    if (!this.playing || !this.ctx) return;
+    const from = this.currentTime;
+    const layout = layoutDecks(decks, targetBpm);
+    this.totalDuration = layout.totalDuration;
+    if (!layout.clips.length || this.totalDuration <= 0) {
+      this.stop();
+      this.onEnded?.();
+      return;
+    }
+    this.stopSources(0.012);
+    const playFrom = Math.max(0, Math.min(from, Math.max(0, this.totalDuration - 0.02)));
+    this.scheduleLayout(this.ctx, layout, preparedById, playFrom, this.ctx.currentTime + 0.012);
+    this.playing = true;
   }
 
   /** Pauses and returns the current arrangement position. */
@@ -188,19 +247,31 @@ export class SectionBlockPlayer {
     }
   }
 
-  private stopSources(): void {
+  private stopSources(fade = 0): void {
     if (this.endTimer !== null) {
       window.clearTimeout(this.endTimer);
       this.endTimer = null;
     }
-    for (const { source, gain } of this.nodes) {
-      try {
-        source.stop();
-      } catch {
-        /* already ended */
+    const now = this.ctx?.currentTime ?? 0;
+    const timeline = this.currentTime;
+    for (const { source, gain, clip } of this.nodes) {
+      const param = gain.gain;
+      const current = fade > 0 ? clipGain(clip, timeline) : 0;
+      if (fade > 0) {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(current, now);
+        param.linearRampToValueAtTime(0, now + fade);
       }
-      source.disconnect();
-      gain.disconnect();
+      source.onended = () => {
+        source.disconnect();
+        gain.disconnect();
+      };
+      try {
+        source.stop(fade > 0 ? now + fade : undefined);
+      } catch {
+        source.disconnect();
+        gain.disconnect();
+      }
     }
     this.nodes = [];
   }

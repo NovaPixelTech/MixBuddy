@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
 import { SetMap } from './components/SetMap';
+import { VolumeCurveEditor } from './components/VolumeCurveEditor';
 import type { MixPlan, MixSettings, Track } from './types';
 import {
   analyzeBuffer,
@@ -27,11 +28,12 @@ import {
   layoutDecks,
   makeDeck,
   makeDeckBlock,
+  makeEnvelope,
   type DeckBlock,
   type JoinId,
   type MashupDeck,
+  type ScheduledClip,
   type SectionBlock,
-  type VolumeCurve,
 } from './lib/sectionBlocks';
 import {
   disposeVocalRemovalWorker,
@@ -198,8 +200,20 @@ function App() {
   const sectionAnalysisTokenRef = useRef(0);
   const blockPlayerRef = useRef<SectionBlockPlayer | null>(null);
   const blockExportUrlRef = useRef<string | null>(null);
+  const decksRef = useRef<MashupDeck[]>(decks);
   const preparedSectionsRef = useRef<Map<string, PreparedSection>>(new Map());
   const auditionTokenRef = useRef(0);
+  const timelineDragRef = useRef<{
+    instanceId: string;
+    initialStart: number;
+    startX: number;
+    laneWidth: number;
+    totalDuration: number;
+    moved: boolean;
+    lastAppliedAt: number;
+  } | null>(null);
+  const suppressTimelineClickRef = useRef(false);
+  const [dragReadout, setDragReadout] = useState<string | null>(null);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
   const suggestedTrackIds = useMemo(
@@ -337,6 +351,17 @@ function App() {
     setIsBlockPlaying(false);
     setBlockPlayhead(0);
   }, []);
+
+  /** Applies an arrangement change without interrupting live playback. */
+  const applyDecks = useCallback((next: MashupDeck[], mode: 'timing' | 'envelope' = 'timing') => {
+    decksRef.current = next;
+    setDecks(next);
+    setBlockExportUrl(null);
+    const player = blockPlayerRef.current;
+    if (!player?.isPlaying) return;
+    if (mode === 'envelope') player.updateEnvelopes(next, targetBpm);
+    else player.reschedule(next, preparedSectionsRef.current, targetBpm);
+  }, [targetBpm]);
 
   /** Ensures every needed whole section is beatmapped to the shared tempo.
    *  Stretched regions are cached so replays and exports are instant. */
@@ -629,45 +654,42 @@ function App() {
   };
 
   const handleAddBlock = (block: SectionBlock) => {
-    stopBlockPlayback();
-    setBlockExportUrl(null);
     const targetDeckId = activeDeck?.id ?? validDecks[0]?.id;
     if (!targetDeckId) return;
-    setDecks((previous) => previous.map((deck) => (
+    applyDecks(decks.map((deck) => (
       deck.id === targetDeckId
         ? { ...deck, blocks: [...deck.blocks, makeDeckBlock(block, defaultJoin)] }
         : deck
     )));
+    if (blockPlayerRef.current?.isPlaying) {
+      void ensurePreparedSections([block])
+        .then(() => blockPlayerRef.current?.reschedule(decksRef.current, preparedSectionsRef.current, targetBpm))
+        .catch((error) => console.error(error));
+    }
   };
 
   const handleMoveBlockToDeck = (fromDeckId: string, instanceId: string, toDeckId: string) => {
     if (fromDeckId === toDeckId) return;
-    stopBlockPlayback();
-    setBlockExportUrl(null);
-    setDecks((previous) => {
-      const source = previous.find((deck) => deck.id === fromDeckId);
-      const entry = source?.blocks.find((item) => item.instanceId === instanceId);
-      if (!entry) return previous;
-      return previous.map((deck) => {
-        if (deck.id === fromDeckId) {
-          return { ...deck, blocks: deck.blocks.filter((item) => item.instanceId !== instanceId) };
-        }
-        if (deck.id === toDeckId) {
-          return { ...deck, blocks: [...deck.blocks, entry] };
-        }
-        return deck;
-      });
-    });
+    const source = decks.find((deck) => deck.id === fromDeckId);
+    const entry = source?.blocks.find((item) => item.instanceId === instanceId);
+    if (!entry) return;
+    applyDecks(decks.map((deck) => {
+      if (deck.id === fromDeckId) {
+        return { ...deck, blocks: deck.blocks.filter((item) => item.instanceId !== instanceId) };
+      }
+      if (deck.id === toDeckId) {
+        return { ...deck, blocks: [...deck.blocks, entry] };
+      }
+      return deck;
+    }));
   };
 
   const handleUpdateDeckBlock = (
     deckId: string,
     instanceId: string,
-    patch: Partial<Pick<DeckBlock, 'join' | 'volume' | 'curve'>>,
+    patch: Partial<Pick<DeckBlock, 'join' | 'envelope' | 'curve' | 'startAt'>>,
   ) => {
-    stopBlockPlayback();
-    setBlockExportUrl(null);
-    setDecks((previous) => previous.map((deck) => (
+    const next = decks.map((deck) => (
       deck.id === deckId
         ? {
           ...deck,
@@ -676,13 +698,36 @@ function App() {
           )),
         }
         : deck
-    )));
+    ));
+    const envelopeOnly = Object.keys(patch).every((key) => key === 'envelope' || key === 'curve');
+    applyDecks(next, envelopeOnly ? 'envelope' : 'timing');
+  };
+
+  /** Drag-and-drop placement: sets a block's exact timeline start, optionally
+   *  moving it to another deck lane, without stopping live playback. */
+  const handlePlaceBlock = (instanceId: string, startAt: number, toDeckId?: string) => {
+    const sourceDeck = decks.find((deck) => deck.blocks.some((item) => item.instanceId === instanceId));
+    const entry = sourceDeck?.blocks.find((item) => item.instanceId === instanceId);
+    if (!sourceDeck || !entry) return;
+    const offset = Math.max(0, Math.min(900, Math.round(startAt * 20) / 20));
+    const placed: DeckBlock = { ...entry, startAt: offset };
+    const destinationId = toDeckId ?? sourceDeck.id;
+    applyDecks(decks.map((deck) => {
+      if (deck.id === sourceDeck.id && deck.id === destinationId) {
+        return { ...deck, blocks: deck.blocks.map((item) => item.instanceId === instanceId ? placed : item) };
+      }
+      if (deck.id === sourceDeck.id) {
+        return { ...deck, blocks: deck.blocks.filter((item) => item.instanceId !== instanceId) };
+      }
+      if (deck.id === destinationId) {
+        return { ...deck, blocks: [...deck.blocks, placed] };
+      }
+      return deck;
+    }));
   };
 
   const handleMoveDeckBlock = (deckId: string, index: number, direction: -1 | 1) => {
-    stopBlockPlayback();
-    setBlockExportUrl(null);
-    setDecks((previous) => previous.map((deck) => {
+    applyDecks(decks.map((deck) => {
       if (deck.id !== deckId) return deck;
       const target = index + direction;
       if (target < 0 || target >= deck.blocks.length) return deck;
@@ -694,9 +739,7 @@ function App() {
   };
 
   const handleRemoveDeckBlock = (deckId: string, instanceId: string) => {
-    stopBlockPlayback();
-    setBlockExportUrl(null);
-    setDecks((previous) => previous.map((deck) => (
+    applyDecks(decks.map((deck) => (
       deck.id === deckId
         ? { ...deck, blocks: deck.blocks.filter((entry) => entry.instanceId !== instanceId) }
         : deck
@@ -708,40 +751,46 @@ function App() {
     setBlockExportUrl(null);
   };
 
-  const handleSetDeckOffset = (deckId: string, seconds: number) => {
-    stopBlockPlayback();
-    setBlockExportUrl(null);
-    const offset = Math.max(0, Math.min(900, Number.isFinite(seconds) ? seconds : 0));
-    setDecks((previous) => previous.map((deck) => (
-      deck.id === deckId ? { ...deck, startAt: offset } : deck
-    )));
-  };
-
   const handleAlignDeckToEnd = (deckId: string) => {
     const reference = validDecks.find((deck) => deck.id !== deckId
       && deck.blocks.length > 0) ?? null;
-    const offset = reference
+    const targetOffset = reference
       ? Math.max(...arrangement.clips
         .filter((clip) => clip.deckId === reference.id)
         .map((clip) => clip.endAt), 0)
       : 0;
-    handleSetDeckOffset(deckId, Math.round(offset * 10) / 10);
+    const deck = decks.find((item) => item.id === deckId);
+    if (!deck) return;
+    const deckStarts = layoutDecks([deck], targetBpm).clips.map((clip) => clip.startAt);
+    const currentStart = deckStarts.length ? Math.min(...deckStarts) : deck.startAt;
+    const delta = Math.round((targetOffset - currentStart) * 20) / 20;
+    applyDecks(decks.map((item) => (
+      item.id === deckId
+        ? {
+          ...item,
+          startAt: Math.max(0, item.startAt + delta),
+          blocks: item.blocks.map((entry) => (
+            entry.startAt !== undefined
+              ? { ...entry, startAt: Math.max(0, entry.startAt + delta) }
+              : entry
+          )),
+        }
+        : item
+    )));
   };
 
   const handleAddDeck = () => {
     if (decks.length >= MAX_DECKS) return;
     const letter = String.fromCharCode(65 + decks.length);
     const id = `deck-${letter.toLowerCase()}-${uid().slice(0, 4)}`;
-    setDecks((previous) => [...previous, makeDeck(id, `Deck ${letter}`)]);
+    applyDecks([...decks, makeDeck(id, `Deck ${letter}`)]);
     setActiveDeckId(id);
   };
 
   const handleRemoveDeck = (deckId: string) => {
     if (decks.length <= 1) return;
-    stopBlockPlayback();
-    setBlockExportUrl(null);
     const nextDecks = decks.filter((deck) => deck.id !== deckId);
-    setDecks(nextDecks);
+    applyDecks(nextDecks);
     if (activeDeckId === deckId) setActiveDeckId(nextDecks[0]?.id ?? '');
   };
 
@@ -811,6 +860,69 @@ function App() {
     const player = blockPlayerRef.current;
     if (!player?.isPlaying) return;
     player.play(validDecks, preparedSectionsRef.current, time, targetBpm);
+  };
+
+  const laneDeckIdAtY = (y: number): string | null => {
+    const lanes = Array.from(document.querySelectorAll('[data-deck-id]'));
+    for (const lane of lanes) {
+      const rect = lane.getBoundingClientRect();
+      if (y >= rect.top && y <= rect.bottom) return lane.getAttribute('data-deck-id');
+    }
+    return null;
+  };
+
+  const handleTimelinePointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+    clip: ScheduledClip,
+  ) => {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    const lane = event.currentTarget.closest('.block-timeline-lane');
+    const laneWidth = lane?.getBoundingClientRect().width ?? 1;
+    timelineDragRef.current = {
+      instanceId: clip.entry.instanceId,
+      initialStart: clip.startAt,
+      startX: event.clientX,
+      laneWidth: Math.max(1, laneWidth),
+      totalDuration: arrangement.totalDuration,
+      moved: false,
+      lastAppliedAt: 0,
+    };
+    suppressTimelineClickRef.current = false;
+    event.currentTarget.closest('.block-timeline')?.setPointerCapture(event.pointerId);
+  };
+
+  const handleTimelinePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = timelineDragRef.current;
+    if (!drag) return;
+    event.stopPropagation();
+    const dx = event.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) < 4) return;
+    drag.moved = true;
+    const now = performance.now();
+    if (now - drag.lastAppliedAt < 80) return;
+    drag.lastAppliedAt = now;
+    const start = Math.max(0, drag.initialStart + dx / drag.laneWidth * drag.totalDuration);
+    const targetDeck = laneDeckIdAtY(event.clientY) ?? undefined;
+    handlePlaceBlock(drag.instanceId, start, targetDeck);
+    setDragReadout(`${formatTime(start)} · ${validDecks.find((deck) => deck.id === targetDeck)?.name ?? ''}`.trim());
+  };
+
+  const handleTimelinePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = timelineDragRef.current;
+    if (!drag) return;
+    timelineDragRef.current = null;
+    setDragReadout(null);
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      /* capture already released */
+    }
+    if (!drag.moved) return;
+    suppressTimelineClickRef.current = true;
+    window.setTimeout(() => { suppressTimelineClickRef.current = false; }, 60);
+    const start = Math.max(0, drag.initialStart + (event.clientX - drag.startX) / drag.laneWidth * drag.totalDuration);
+    handlePlaceBlock(drag.instanceId, start, laneDeckIdAtY(event.clientY) ?? undefined);
   };
 
   const handleExportBlocks = async () => {
@@ -1789,11 +1901,7 @@ function App() {
                         <button
                           type="button"
                           className="btn-ghost"
-                          onClick={() => {
-                            stopBlockPlayback();
-                            setDecks((previous) => previous.map((deck) => ({ ...deck, blocks: [] })));
-                            setBlockExportUrl(null);
-                          }}
+                          onClick={() => applyDecks(decks.map((deck) => ({ ...deck, blocks: [] })))}
                           disabled={!totalBlockCount}
                         >
                           Clear timeline
@@ -1889,29 +1997,43 @@ function App() {
                       <div
                         className="block-timeline"
                         role="presentation"
+                        onPointerMove={handleTimelinePointerMove}
+                        onPointerUp={handleTimelinePointerUp}
+                        onPointerCancel={handleTimelinePointerUp}
                         onClick={(event) => {
+                          if (suppressTimelineClickRef.current) {
+                            suppressTimelineClickRef.current = false;
+                            return;
+                          }
                           const rect = event.currentTarget.getBoundingClientRect();
                           const ratio = (event.clientX - rect.left) / Math.max(1, rect.width);
                           handleSeekBlocks(Math.max(0, Math.min(1, ratio)) * arrangement.totalDuration);
                         }}
                       >
+                        <div className="block-timeline-head">
+                          <span>Drag any block to move its start in real time · drag vertically to switch decks</span>
+                          {dragReadout && <strong className="timeline-drag-readout">{dragReadout}</strong>}
+                        </div>
                         <div className="block-timeline-lanes">
                           {validDecks.filter((deck) => deck.blocks.length > 0).map((deck, laneIndex) => {
                             const clips = arrangement.clips.filter((clip) => clip.deckId === deck.id);
                             return (
-                              <div className="block-timeline-lane" key={deck.id}>
+                              <div className="block-timeline-lane" data-deck-id={deck.id} key={deck.id}>
                                 <span className="block-lane-name">{deck.name}</span>
                                 {clips.map((clip) => {
                                   const left = arrangement.totalDuration > 0
                                     ? clip.startAt / arrangement.totalDuration * 100 : 0;
                                   const width = arrangement.totalDuration > 0
                                     ? (clip.endAt - clip.startAt) / arrangement.totalDuration * 100 : 0;
+                                  const avgLevel = clip.entry.envelope.reduce((sum, v) => sum + v, 0)
+                                    / Math.max(1, clip.entry.envelope.length);
                                   return (
                                     <div
                                       key={clip.entry.instanceId}
                                       className="block-timeline-seg"
-                                      style={{ left: `${left}%`, width: `${width}%`, background: clip.entry.block.color, opacity: 0.35 + clip.entry.volume * 0.65 }}
-                                      title={`${deck.name} · ${clip.entry.block.label} · ${clip.entry.block.trackName} · ${formatTime(clip.startAt)}`}
+                                      onPointerDown={(event) => handleTimelinePointerDown(event, clip)}
+                                      style={{ left: `${left}%`, width: `${width}%`, background: clip.entry.block.color, opacity: 0.35 + avgLevel * 0.65 }}
+                                      title={`${deck.name} · ${clip.entry.block.label} · ${clip.entry.block.trackName} · starts ${formatTime(clip.startAt)} · drag to rearrange`}
                                     >
                                       {width > 7 && <span>{clip.entry.block.label}</span>}
                                     </div>
@@ -1969,19 +2091,8 @@ function App() {
                             </div>
 
                             <div className="deck-offset-row">
-                              <label>
-                                Start at
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={900}
-                                  step={0.5}
-                                  value={deck.startAt}
-                                  onChange={(event) => handleSetDeckOffset(deck.id, Number(event.target.value))}
-                                />
-                                s
-                              </label>
-                              <span>0 s = plays together with other decks</span>
+                              <span className="deck-offset-readout">Deck start {formatTime(deck.startAt)}</span>
+                              <span>Drag blocks on the timeline to place them live · 0 s plays together</span>
                             </div>
 
                             {deck.blocks.length === 0 ? (
@@ -2005,6 +2116,22 @@ function App() {
                                         <small>
                                           Source {formatTime(entry.block.start)}–{formatTime(entry.block.end)} · {formatTime(entry.block.duration)}
                                           {clip ? ` · plays ${formatTime(clip.startAt)}–${formatTime(clip.endAt)}` : ''}
+                                          {entry.startAt !== undefined && (
+                                            <button
+                                              type="button"
+                                              className="inline-reset"
+                                              onClick={(event) => {
+                                                event.stopPropagation();
+                                                const { startAt: _ignored, ...rest } = entry;
+                                                applyDecks(decks.map((item) => item.id === deck.id
+                                                  ? { ...item, blocks: item.blocks.map((block) => block.instanceId === entry.instanceId ? rest : block) }
+                                                  : item));
+                                              }}
+                                              title="Return this block to sequential placement"
+                                            >
+                                              reset start
+                                            </button>
+                                          )}
                                         </small>
                                         <div className="deck-block-controls" onClick={(event) => event.stopPropagation()}>
                                           {validDecks.length > 1 && (
@@ -2031,29 +2158,35 @@ function App() {
                                               ))}
                                             </select>
                                           </label>
-                                          <label className="deck-control deck-volume" title={`Level: ${Math.round(entry.volume * 100)}%`}>
-                                            Volume
-                                            <input
-                                              type="range"
-                                              min={0}
-                                              max={1}
-                                              step={0.01}
-                                              value={entry.volume}
-                                              onChange={(event) => handleUpdateDeckBlock(deck.id, entry.instanceId, { volume: Number(event.target.value) })}
-                                            />
-                                            <span>{Math.round(entry.volume * 100)}%</span>
-                                          </label>
-                                          <label className="deck-control" title="Volume shape across this block">
-                                            Curve
-                                            <select
-                                              value={entry.curve}
-                                              onChange={(event) => handleUpdateDeckBlock(deck.id, entry.instanceId, { curve: event.target.value as VolumeCurve })}
-                                            >
-                                              {VOLUME_CURVES.map((curve) => (
-                                                <option key={curve.id} value={curve.id}>{curve.label}</option>
-                                              ))}
-                                            </select>
-                                          </label>
+                                          <div className="curve-presets" title="Volume curve presets (live)">
+                                            {VOLUME_CURVES.filter((option) => option.id !== 'custom').map((option) => (
+                                              <button
+                                                key={option.id}
+                                                type="button"
+                                                className={`mini-pill ${entry.curve === option.id ? 'active' : ''}`}
+                                                onClick={() => handleUpdateDeckBlock(deck.id, entry.instanceId, {
+                                                  curve: option.id,
+                                                  envelope: makeEnvelope(option.id),
+                                                })}
+                                              >
+                                                {option.label}
+                                              </button>
+                                            ))}
+                                          </div>
+                                        </div>
+                                        <div className="deck-block-curve" onClick={(event) => event.stopPropagation()}>
+                                          <VolumeCurveEditor
+                                            envelope={entry.envelope}
+                                            color={entry.block.color}
+                                            label={`${entry.block.label} of ${entry.block.trackName}`}
+                                            playheadRatio={clip && blockPlayhead >= clip.startAt && blockPlayhead <= clip.endAt
+                                              ? (blockPlayhead - clip.startAt) / Math.max(0.001, clip.duration)
+                                              : null}
+                                            onChange={(envelope) => handleUpdateDeckBlock(deck.id, entry.instanceId, {
+                                              envelope,
+                                              curve: 'custom',
+                                            })}
+                                          />
                                         </div>
                                       </div>
                                       <div className="sequence-actions">
