@@ -74,6 +74,7 @@ export class SectionBlockPlayer {
     prepared: PreparedSection,
     when: number,
     begin: number,
+    fadeInSeconds = 0,
   ): void {
     const intoClip = begin - clip.startAt;
     const sourceOffset = prepared.offset + intoClip;
@@ -84,7 +85,16 @@ export class SectionBlockPlayer {
     const gain = ctx.createGain();
     source.connect(gain);
     gain.connect(destination);
-    scheduleClipEnvelope(gain.gain, when, clip, begin);
+    if (fadeInSeconds > 0) {
+      const fadeEnd = Math.min(when + fadeInSeconds, when + audibleDuration);
+      gain.gain.setValueAtTime(0, when);
+      gain.gain.linearRampToValueAtTime(clipGain(clip, begin + (fadeEnd - when)), fadeEnd);
+      if (fadeEnd < when + audibleDuration) {
+        scheduleClipEnvelope(gain.gain, fadeEnd, clip, begin + (fadeEnd - when));
+      }
+    } else {
+      scheduleClipEnvelope(gain.gain, when, clip, begin);
+    }
     source.start(when, sourceOffset, audibleDuration);
     this.nodes.push({ source, gain, clip });
   }
@@ -95,6 +105,7 @@ export class SectionBlockPlayer {
     preparedById: Map<string, PreparedSection>,
     playFrom: number,
     startCtx: number,
+    fadeInSeconds = 0,
   ): void {
     const master = this.master!;
     for (const clip of layout.clips) {
@@ -103,7 +114,7 @@ export class SectionBlockPlayer {
       if (!prepared) continue;
       const begin = Math.max(clip.startAt, playFrom);
       const when = startCtx + (begin - playFrom);
-      this.scheduleClip(ctx, master, clip, prepared, when, begin);
+      this.scheduleClip(ctx, master, clip, prepared, when, begin, fadeInSeconds);
     }
     this.startCtxTime = startCtx;
     this.startTimeline = playFrom;
@@ -180,9 +191,10 @@ export class SectionBlockPlayer {
       this.onEnded?.();
       return;
     }
-    this.stopSources(0.012);
+    // Overlap the old fade-out with the new fade-in so dragging never leaves a gap.
+    this.stopSources(0.022);
     const playFrom = Math.max(0, Math.min(from, Math.max(0, this.totalDuration - 0.02)));
-    this.scheduleLayout(this.ctx, layout, preparedById, playFrom, this.ctx.currentTime + 0.012);
+    this.scheduleLayout(this.ctx, layout, preparedById, playFrom, this.ctx.currentTime + 0.01, 0.012);
     this.playing = true;
   }
 

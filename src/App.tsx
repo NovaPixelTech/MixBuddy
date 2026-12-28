@@ -201,7 +201,12 @@ function App() {
   const blockPlayerRef = useRef<SectionBlockPlayer | null>(null);
   const blockExportUrlRef = useRef<string | null>(null);
   const decksRef = useRef<MashupDeck[]>(decks);
+  /** WSOLA cache keyed by `${block.id}@${factor}` (internal to prepareBeatmappedSections). */
   const preparedSectionsRef = useRef<Map<string, PreparedSection>>(new Map());
+  /** Live playback map keyed by plain `block.id`, as expected by SectionBlockPlayer. */
+  const livePreparedRef = useRef<Map<string, PreparedSection>>(new Map());
+  const preparedBpmRef = useRef<number | null | undefined>(undefined);
+  const prepareQueueRef = useRef<Promise<Map<string, PreparedSection>> | null>(null);
   const auditionTokenRef = useRef(0);
   const timelineDragRef = useRef<{
     instanceId: string;
@@ -209,6 +214,8 @@ function App() {
     startX: number;
     laneWidth: number;
     totalDuration: number;
+    lastStart: number;
+    lastDeckId: string | undefined;
     moved: boolean;
     lastAppliedAt: number;
   } | null>(null);
@@ -352,6 +359,73 @@ function App() {
     setBlockPlayhead(0);
   }, []);
 
+  // The live prepared map only holds sections at the current target tempo.
+  useEffect(() => {
+    livePreparedRef.current.clear();
+    preparedBpmRef.current = targetBpm;
+  }, [targetBpm]);
+
+  /** Ensures every needed whole section is beatmapped to the shared tempo.
+   *  Stretched regions are cached so replays and exports are instant, and the
+   *  live map keyed by block.id is kept in sync for non-stopping edits. */
+  const ensurePreparedSections = useCallback(async (blocks: SectionBlock[]) => {
+    const originals = new Map(readyTracks.flatMap((track) => (
+      track.buffer ? [[track.id, track.buffer] as const] : []
+    )));
+    if (preparedBpmRef.current !== targetBpm) {
+      livePreparedRef.current.clear();
+      preparedBpmRef.current = targetBpm;
+    }
+    setIsPreparingBeatmap(true);
+    setBeatmapProgress(0);
+    try {
+      const prepared = await prepareBeatmappedSections(
+        blocks,
+        originals,
+        targetBpm,
+        preparedSectionsRef.current,
+        (progress) => setBeatmapProgress(progress),
+      );
+      for (const [id, section] of prepared) livePreparedRef.current.set(id, section);
+      return prepared;
+    } finally {
+      setIsPreparingBeatmap(false);
+      setBeatmapProgress(0);
+    }
+  }, [readyTracks, targetBpm]);
+
+  /** Re-schedules live clips, preparing any newly added block first if needed. */
+  const rescheduleLive = useCallback((next: MashupDeck[]) => {
+    const player = blockPlayerRef.current;
+    if (!player?.isPlaying) return;
+    const missing: SectionBlock[] = [];
+    const seen = new Set<string>();
+    for (const deck of next) {
+      for (const entry of deck.blocks) {
+        if (seen.has(entry.block.id) || livePreparedRef.current.has(entry.block.id)) continue;
+        seen.add(entry.block.id);
+        missing.push(entry.block);
+      }
+    }
+    if (!missing.length) {
+      player.reschedule(next, livePreparedRef.current, targetBpm);
+      return;
+    }
+    if (!prepareQueueRef.current) {
+      prepareQueueRef.current = ensurePreparedSections(missing)
+        .catch((error) => {
+          console.error(error);
+          return livePreparedRef.current;
+        })
+        .finally(() => { prepareQueueRef.current = null; });
+    }
+    void prepareQueueRef.current.then(() => {
+      if (blockPlayerRef.current?.isPlaying) {
+        blockPlayerRef.current.reschedule(decksRef.current, livePreparedRef.current, targetBpm);
+      }
+    });
+  }, [ensurePreparedSections, targetBpm]);
+
   /** Applies an arrangement change without interrupting live playback. */
   const applyDecks = useCallback((next: MashupDeck[], mode: 'timing' | 'envelope' = 'timing') => {
     decksRef.current = next;
@@ -360,30 +434,8 @@ function App() {
     const player = blockPlayerRef.current;
     if (!player?.isPlaying) return;
     if (mode === 'envelope') player.updateEnvelopes(next, targetBpm);
-    else player.reschedule(next, preparedSectionsRef.current, targetBpm);
-  }, [targetBpm]);
-
-  /** Ensures every needed whole section is beatmapped to the shared tempo.
-   *  Stretched regions are cached so replays and exports are instant. */
-  const ensurePreparedSections = useCallback(async (blocks: SectionBlock[]) => {
-    const originals = new Map(readyTracks.flatMap((track) => (
-      track.buffer ? [[track.id, track.buffer] as const] : []
-    )));
-    setIsPreparingBeatmap(true);
-    setBeatmapProgress(0);
-    try {
-      return await prepareBeatmappedSections(
-        blocks,
-        originals,
-        targetBpm,
-        preparedSectionsRef.current,
-        (progress) => setBeatmapProgress(progress),
-      );
-    } finally {
-      setIsPreparingBeatmap(false);
-      setBeatmapProgress(0);
-    }
-  }, [readyTracks, targetBpm]);
+    else rescheduleLive(next);
+  }, [rescheduleLive, targetBpm]);
 
   const getBlockPlayer = useCallback(() => {
     if (!blockPlayerRef.current) {
@@ -656,16 +708,11 @@ function App() {
   const handleAddBlock = (block: SectionBlock) => {
     const targetDeckId = activeDeck?.id ?? validDecks[0]?.id;
     if (!targetDeckId) return;
-    applyDecks(decks.map((deck) => (
+    applyDecks(decksRef.current.map((deck) => (
       deck.id === targetDeckId
         ? { ...deck, blocks: [...deck.blocks, makeDeckBlock(block, defaultJoin)] }
         : deck
     )));
-    if (blockPlayerRef.current?.isPlaying) {
-      void ensurePreparedSections([block])
-        .then(() => blockPlayerRef.current?.reschedule(decksRef.current, preparedSectionsRef.current, targetBpm))
-        .catch((error) => console.error(error));
-    }
   };
 
   const handleMoveBlockToDeck = (fromDeckId: string, instanceId: string, toDeckId: string) => {
@@ -689,7 +736,7 @@ function App() {
     instanceId: string,
     patch: Partial<Pick<DeckBlock, 'join' | 'envelope' | 'curve' | 'startAt'>>,
   ) => {
-    const next = decks.map((deck) => (
+    const next = decksRef.current.map((deck) => (
       deck.id === deckId
         ? {
           ...deck,
@@ -706,13 +753,13 @@ function App() {
   /** Drag-and-drop placement: sets a block's exact timeline start, optionally
    *  moving it to another deck lane, without stopping live playback. */
   const handlePlaceBlock = (instanceId: string, startAt: number, toDeckId?: string) => {
-    const sourceDeck = decks.find((deck) => deck.blocks.some((item) => item.instanceId === instanceId));
+    const sourceDeck = decksRef.current.find((deck) => deck.blocks.some((item) => item.instanceId === instanceId));
     const entry = sourceDeck?.blocks.find((item) => item.instanceId === instanceId);
     if (!sourceDeck || !entry) return;
     const offset = Math.max(0, Math.min(900, Math.round(startAt * 20) / 20));
     const placed: DeckBlock = { ...entry, startAt: offset };
     const destinationId = toDeckId ?? sourceDeck.id;
-    applyDecks(decks.map((deck) => {
+    applyDecks(decksRef.current.map((deck) => {
       if (deck.id === sourceDeck.id && deck.id === destinationId) {
         return { ...deck, blocks: deck.blocks.map((item) => item.instanceId === instanceId ? placed : item) };
       }
@@ -859,7 +906,18 @@ function App() {
     setBlockPlayhead(time);
     const player = blockPlayerRef.current;
     if (!player?.isPlaying) return;
-    player.play(validDecks, preparedSectionsRef.current, time, targetBpm);
+    const missing = arrangementBlocks.filter((block) => !livePreparedRef.current.has(block.id));
+    if (missing.length) {
+      void ensurePreparedSections(missing)
+        .then(() => {
+          if (blockPlayerRef.current?.isPlaying) {
+            blockPlayerRef.current.play(validDecks, livePreparedRef.current, time, targetBpm);
+          }
+        })
+        .catch((error) => console.error(error));
+      return;
+    }
+    player.play(validDecks, livePreparedRef.current, time, targetBpm);
   };
 
   const laneDeckIdAtY = (y: number): string | null => {
@@ -885,6 +943,8 @@ function App() {
       startX: event.clientX,
       laneWidth: Math.max(1, laneWidth),
       totalDuration: arrangement.totalDuration,
+      lastStart: clip.startAt,
+      lastDeckId: clip.deckId,
       moved: false,
       lastAppliedAt: 0,
     };
@@ -900,10 +960,13 @@ function App() {
     if (!drag.moved && Math.abs(dx) < 4) return;
     drag.moved = true;
     const now = performance.now();
-    if (now - drag.lastAppliedAt < 80) return;
+    if (now - drag.lastAppliedAt < 120) return;
     drag.lastAppliedAt = now;
     const start = Math.max(0, drag.initialStart + dx / drag.laneWidth * drag.totalDuration);
     const targetDeck = laneDeckIdAtY(event.clientY) ?? undefined;
+    if (Math.abs(start - drag.lastStart) < 0.02 && targetDeck === drag.lastDeckId) return;
+    drag.lastStart = start;
+    drag.lastDeckId = targetDeck;
     handlePlaceBlock(drag.instanceId, start, targetDeck);
     setDragReadout(`${formatTime(start)} · ${validDecks.find((deck) => deck.id === targetDeck)?.name ?? ''}`.trim());
   };
@@ -922,7 +985,10 @@ function App() {
     suppressTimelineClickRef.current = true;
     window.setTimeout(() => { suppressTimelineClickRef.current = false; }, 60);
     const start = Math.max(0, drag.initialStart + (event.clientX - drag.startX) / drag.laneWidth * drag.totalDuration);
-    handlePlaceBlock(drag.instanceId, start, laneDeckIdAtY(event.clientY) ?? undefined);
+    const targetDeck = laneDeckIdAtY(event.clientY) ?? undefined;
+    if (Math.abs(start - drag.lastStart) >= 0.02 || targetDeck !== drag.lastDeckId) {
+      handlePlaceBlock(drag.instanceId, start, targetDeck);
+    }
   };
 
   const handleExportBlocks = async () => {
@@ -2123,7 +2189,7 @@ function App() {
                                               onClick={(event) => {
                                                 event.stopPropagation();
                                                 const { startAt: _ignored, ...rest } = entry;
-                                                applyDecks(decks.map((item) => item.id === deck.id
+                                                applyDecks(decksRef.current.map((item) => item.id === deck.id
                                                   ? { ...item, blocks: item.blocks.map((block) => block.instanceId === entry.instanceId ? rest : block) }
                                                   : item));
                                               }}
