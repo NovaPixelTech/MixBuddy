@@ -6,6 +6,7 @@ import {
   analyzeBuffer,
   audioBufferToMp3,
   buildLayeredMixPlan,
+  clamp,
   decodeFile,
   fileDisplayName,
   formatTime,
@@ -16,6 +17,7 @@ import {
 import { suggestCompatibleKeyGroup } from './lib/key';
 import { SectionBlockPlayer, renderSectionArrangementMp3 } from './lib/blockPlayer';
 import { analyzeTrackStructures } from './lib/mashupAi';
+import { prepareBeatmappedSections, type PreparedSection } from './lib/timeStretch';
 import {
   JOIN_OPTIONS,
   MAX_DECKS,
@@ -167,6 +169,11 @@ function App() {
   ]);
   const [activeDeckId, setActiveDeckId] = useState('deck-a');
   const [defaultJoin, setDefaultJoin] = useState<JoinId>('short');
+  const [beatmapEnabled, setBeatmapEnabled] = useState(true);
+  const [useAutoTargetBpm, setUseAutoTargetBpm] = useState(true);
+  const [customTargetBpm, setCustomTargetBpm] = useState(124);
+  const [isPreparingBeatmap, setIsPreparingBeatmap] = useState(false);
+  const [beatmapProgress, setBeatmapProgress] = useState(0);
   const [isBlockPlaying, setIsBlockPlaying] = useState(false);
   const [blockPlayhead, setBlockPlayhead] = useState(0);
   const [auditioningBlockId, setAuditioningBlockId] = useState<string | null>(null);
@@ -191,6 +198,8 @@ function App() {
   const sectionAnalysisTokenRef = useRef(0);
   const blockPlayerRef = useRef<SectionBlockPlayer | null>(null);
   const blockExportUrlRef = useRef<string | null>(null);
+  const preparedSectionsRef = useRef<Map<string, PreparedSection>>(new Map());
+  const auditionTokenRef = useRef(0);
 
   const readyTracks = useMemo(() => tracks.filter((t) => t.status === 'ready'), [tracks]);
   const suggestedTrackIds = useMemo(
@@ -239,14 +248,35 @@ function App() {
       blocks: deck.blocks.filter((entry) => validIds.has(entry.block.id)),
     }));
   }, [allSectionBlocks, decks]);
-  const arrangement = useMemo(() => layoutDecks(validDecks), [validDecks]);
+  const arrangementBlocks = useMemo(() => {
+    const unique = new Map<string, SectionBlock>();
+    for (const deck of validDecks) {
+      for (const entry of deck.blocks) unique.set(entry.block.id, entry.block);
+    }
+    return [...unique.values()];
+  }, [validDecks]);
+  const autoTargetBpm = useMemo(() => {
+    const bpms = (arrangementBlocks.length ? arrangementBlocks : sectionBlocks)
+      .map((block) => block.bpm)
+      .filter((bpm) => bpm > 0)
+      .sort((a, b) => a - b);
+    if (!bpms.length) return 120;
+    const middle = Math.floor(bpms.length / 2);
+    const median = bpms.length % 2 ? bpms[middle] : (bpms[middle - 1] + bpms[middle]) / 2;
+    return Math.round(median * 2) / 2;
+  }, [arrangementBlocks, sectionBlocks]);
+  const targetBpm = beatmapEnabled
+    ? (useAutoTargetBpm ? autoTargetBpm : customTargetBpm)
+    : null;
+  const arrangement = useMemo(() => layoutDecks(validDecks, targetBpm), [validDecks, targetBpm]);
   const arrangementHints = useMemo(() => inspectArrangementHints(
     validDecks,
     new Map(readyTracks.flatMap((track) => (
       track.analysis ? [[track.id, track.analysis.key] as const] : []
     ))),
     new Map(readyTracks.map((track) => [track.id, track.analysis?.bpm ?? 0])),
-  ), [validDecks, readyTracks]);
+    targetBpm,
+  ), [validDecks, readyTracks, targetBpm]);
   const activeClip = useMemo(() => {
     for (let i = arrangement.clips.length - 1; i >= 0; i--) {
       const clip = arrangement.clips[i];
@@ -307,6 +337,28 @@ function App() {
     setIsBlockPlaying(false);
     setBlockPlayhead(0);
   }, []);
+
+  /** Ensures every needed whole section is beatmapped to the shared tempo.
+   *  Stretched regions are cached so replays and exports are instant. */
+  const ensurePreparedSections = useCallback(async (blocks: SectionBlock[]) => {
+    const originals = new Map(readyTracks.flatMap((track) => (
+      track.buffer ? [[track.id, track.buffer] as const] : []
+    )));
+    setIsPreparingBeatmap(true);
+    setBeatmapProgress(0);
+    try {
+      return await prepareBeatmappedSections(
+        blocks,
+        originals,
+        targetBpm,
+        preparedSectionsRef.current,
+        (progress) => setBeatmapProgress(progress),
+      );
+    } finally {
+      setIsPreparingBeatmap(false);
+      setBeatmapProgress(0);
+    }
+  }, [readyTracks, targetBpm]);
 
   const getBlockPlayer = useCallback(() => {
     if (!blockPlayerRef.current) {
@@ -651,6 +703,11 @@ function App() {
     )));
   };
 
+  const invalidateBeatmapOutput = () => {
+    stopBlockPlayback();
+    setBlockExportUrl(null);
+  };
+
   const handleSetDeckOffset = (deckId: string, seconds: number) => {
     stopBlockPlayback();
     setBlockExportUrl(null);
@@ -696,12 +753,20 @@ function App() {
       setAuditioningBlockId(null);
       return;
     }
-    const buffer = readyTracks.find((track) => track.id === block.trackId)?.buffer;
-    if (!buffer) return;
+    const token = ++auditionTokenRef.current;
     player.stop();
     setIsBlockPlaying(false);
-    void player.audition(buffer, block.start, block.duration, () => setAuditioningBlockId(null))
-      .then(() => setAuditioningBlockId(key))
+    void ensurePreparedSections([block])
+      .then((prepared) => {
+        if (token !== auditionTokenRef.current) return;
+        const section = prepared.get(block.id);
+        if (!section) return;
+        return player.audition(section, () => {
+          if (token === auditionTokenRef.current) setAuditioningBlockId(null);
+        }).then(() => {
+          if (token === auditionTokenRef.current) setAuditioningBlockId(key);
+        });
+      })
       .catch((error) => {
         console.error(error);
         showToast('Could not preview this section.');
@@ -709,6 +774,7 @@ function App() {
   };
 
   const handleToggleBlockPlay = async () => {
+    if (isPreparingBeatmap) return;
     const player = getBlockPlayer();
     if (player.isPlaying) {
       const position = player.pause();
@@ -720,20 +786,23 @@ function App() {
       showToast('Add section blocks to your timeline first.');
       return;
     }
-    const buffers = new Map(readyTracks.flatMap((track) => (
-      track.buffer ? [[track.id, track.buffer] as const] : []
-    )));
     player.stopPreview();
     setAuditioningBlockId(null);
     audioRef.current?.pause();
     setIsPlaying(false);
     const resumeAt = blockPlayhead >= arrangement.totalDuration - 0.05 ? 0 : blockPlayhead;
-    const started = player.play(validDecks, buffers, resumeAt);
-    if (started) {
-      setIsBlockPlaying(true);
-      setBlockPlayhead(resumeAt);
-    } else {
-      showToast('Could not start playback of these sections.');
+    try {
+      const prepared = await ensurePreparedSections(arrangementBlocks);
+      const started = player.play(validDecks, prepared, resumeAt, targetBpm);
+      if (started) {
+        setIsBlockPlaying(true);
+        setBlockPlayhead(resumeAt);
+      } else {
+        showToast('Could not start playback of these sections.');
+      }
+    } catch (error) {
+      console.error(error);
+      showToast('Could not beatmap these sections to the target tempo.');
     }
   };
 
@@ -741,10 +810,7 @@ function App() {
     setBlockPlayhead(time);
     const player = blockPlayerRef.current;
     if (!player?.isPlaying) return;
-    const buffers = new Map(readyTracks.flatMap((track) => (
-      track.buffer ? [[track.id, track.buffer] as const] : []
-    )));
-    player.play(validDecks, buffers, time);
+    player.play(validDecks, preparedSectionsRef.current, time, targetBpm);
   };
 
   const handleExportBlocks = async () => {
@@ -755,12 +821,11 @@ function App() {
     setIsExportingBlocks(true);
     setExportProgress(0);
     try {
-      const buffers = new Map(readyTracks.flatMap((track) => (
-        track.buffer ? [[track.id, track.buffer] as const] : []
-      )));
+      const prepared = await ensurePreparedSections(arrangementBlocks);
       const blob = await renderSectionArrangementMp3(
         validDecks,
-        buffers,
+        prepared,
+        targetBpm,
         (progress) => setExportProgress(progress),
       );
       if (blockExportUrlRef.current) URL.revokeObjectURL(blockExportUrlRef.current);
@@ -1595,7 +1660,7 @@ function App() {
                     ? 'Running locally on this device…'
                     : sectionBlocks.length
                       ? `${sectionBlocks.length} whole section${sectionBlocks.length === 1 ? '' : 's'} ready to arrange.`
-                      : 'LinkSeg labels whole regions locally; original audio and keys stay untouched.'}
+                      : 'LinkSeg labels whole regions locally; every inserted section is beatmapped to one tempo with its original key intact.'}
                 </span>
               </div>
 
@@ -1668,7 +1733,9 @@ function App() {
                             </div>
                             <strong className="block-track" title={block.trackName}>{block.trackName}</strong>
                             <small className="block-detail">
-                              {formatTime(block.start)}–{formatTime(block.end)} · {Math.round(block.bpm)} BPM · {block.keyCamelot}
+                              {formatTime(block.start)}–{formatTime(block.end)} · {Math.round(block.bpm)} BPM
+                              {targetBpm && block.bpm && Math.abs(block.bpm - targetBpm) > 0.1 && ` → ${targetBpm} BPM`}
+                              {' · '}{block.keyCamelot}
                             </small>
                             <div className="block-card-actions">
                               <select
@@ -1706,7 +1773,7 @@ function App() {
                         <h3 className="block-section-title">Parallel section timeline · real-time playback</h3>
                         <p className="block-section-help">
                           {totalBlockCount
-                            ? `${totalBlockCount} block${totalBlockCount === 1 ? '' : 's'} on ${validDecks.filter((deck) => deck.blocks.length).length} deck${validDecks.filter((deck) => deck.blocks.length).length === 1 ? '' : 's'} · ${formatTime(arrangement.totalDuration)} · original audio, original keys.`
+                            ? `${totalBlockCount} block${totalBlockCount === 1 ? '' : 's'} on ${validDecks.filter((deck) => deck.blocks.length).length} deck${validDecks.filter((deck) => deck.blocks.length).length === 1 ? '' : 's'} · ${formatTime(arrangement.totalDuration)} · ${targetBpm ? `${targetBpm} BPM shared tempo, original keys.` : 'original tempos, original keys.'}`
                             : 'Add blocks above to start composing your mashup.'}
                         </p>
                       </div>
@@ -1751,6 +1818,72 @@ function App() {
                       </div>
                       <span className="block-crossfade-help">Each block can override this join below.</span>
                     </div>
+
+                    <div className="block-beatmap-row">
+                      <label className="beatmap-toggle">
+                        <input
+                          type="checkbox"
+                          checked={beatmapEnabled}
+                          onChange={(event) => {
+                            invalidateBeatmapOutput();
+                            setBeatmapEnabled(event.target.checked);
+                          }}
+                        />
+                        Beatmapped to one tempo
+                      </label>
+                      {beatmapEnabled && (
+                        <>
+                          <div className="mini-pills">
+                            <button
+                              type="button"
+                              className={`mini-pill ${useAutoTargetBpm ? 'active' : ''}`}
+                              onClick={() => {
+                                invalidateBeatmapOutput();
+                                setUseAutoTargetBpm(true);
+                              }}
+                            >
+                              Auto ({autoTargetBpm} BPM)
+                            </button>
+                            <button
+                              type="button"
+                              className={`mini-pill ${!useAutoTargetBpm ? 'active' : ''}`}
+                              onClick={() => {
+                                invalidateBeatmapOutput();
+                                setUseAutoTargetBpm(false);
+                              }}
+                            >
+                              Custom BPM
+                            </button>
+                          </div>
+                          {!useAutoTargetBpm && (
+                            <label className="beatmap-bpm-input">
+                              Target
+                              <input
+                                type="number"
+                                min={60}
+                                max={180}
+                                step={0.5}
+                                value={customTargetBpm}
+                                onChange={(event) => {
+                                  invalidateBeatmapOutput();
+                                  setCustomTargetBpm(clamp(Number(event.target.value) || 120, 60, 180));
+                                }}
+                              />
+                              BPM
+                            </label>
+                          )}
+                          <span className="block-crossfade-help">
+                            Every section played on any deck is time-stretched to {targetBpm} BPM with its original key preserved.
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {isPreparingBeatmap && (
+                      <div className="beatmap-progress">
+                        Beatmapping sections to {targetBpm ?? 'their original'} BPM… {Math.round(beatmapProgress * 100)}%
+                      </div>
+                    )}
 
                     {totalBlockCount > 0 && (
                       <div
@@ -1986,7 +2119,7 @@ function App() {
                             type="button"
                             className={`btn-secondary ${isExportingBlocks ? 'is-working' : ''}`}
                             onClick={() => void handleExportBlocks()}
-                            disabled={isExportingBlocks}
+                            disabled={isExportingBlocks || isPreparingBeatmap}
                           >
                             {isExportingBlocks ? (
                               <>
@@ -1998,7 +2131,7 @@ function App() {
                           {blockExportUrl && (
                             <button type="button" className="btn-ghost" onClick={downloadBlockMashup}>Download MP3</button>
                           )}
-                          <span>Live playback starts instantly from your original audio; export renders the exact same decks offline.</span>
+                          <span>Live playback prepares each whole section once at the shared tempo; export renders the exact same beatmapped decks offline.</span>
                         </div>
                       </>
                     )}

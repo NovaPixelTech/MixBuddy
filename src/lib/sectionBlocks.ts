@@ -2,7 +2,7 @@ import { formatTime, makeIdColor, uid } from './audio';
 import { areKeysCompatible, type MusicalKey } from './key';
 import type { Track } from '../types';
 
-/** One intact, unmodified region of an imported track as labeled by LinkSeg. */
+/** One intact region of an imported track as labeled by LinkSeg. */
 export type SectionBlock = {
   id: string;
   trackId: string;
@@ -57,6 +57,8 @@ export type ScheduledClip = {
   deckId: string;
   startAt: number; // absolute arrangement time
   endAt: number;
+  duration: number; // beatmapped duration on the arrangement timeline
+  stretchFactor: number; // beatmapped duration / original duration
   fadeIn: number; // equal-power join fade at the start
   fadeOut: number; // equal-power join fade at the end
   curveSeconds: number; // length of the volume curve at start/end
@@ -84,8 +86,8 @@ export function makeDeckBlock(block: SectionBlock, join: JoinId = 'short'): Deck
 
 const MIN_SECTION_SECONDS = 2;
 
-/** Turns LinkSeg's whole regions into playable blocks without slicing, pitch
- *  shifting or time-stretching the original audio. */
+/** Turns LinkSeg's whole regions into playable blocks without slicing or pitch
+ *  shifting; optional beatmapping scales duration while preserving key. */
 export function buildSectionBlocks(tracks: Track[]): SectionBlock[] {
   const blocks: SectionBlock[] = [];
   for (const track of tracks) {
@@ -116,38 +118,45 @@ export function buildSectionBlocks(tracks: Track[]): SectionBlock[] {
   return blocks;
 }
 
-/** Lays out every deck on a shared timeline. A block's `join` sets its overlap
- *  with the previous block on the same deck (or its entry fade-in if it is the
- *  first block on that deck). Decks run in parallel from their `startAt`. */
-export function layoutDecks(decks: MashupDeck[]): {
+/** Lays out every deck on a shared timeline. Blocks are beatmapped to
+ *  `targetBpm` (pitch-preserving) when supplied; a block's `join` sets its
+ *  overlap with the previous block on the same deck (or its entry fade-in if
+ *  it is the first block on that deck). Decks run in parallel from `startAt`. */
+export function layoutDecks(decks: MashupDeck[], targetBpm: number | null = null): {
   clips: ScheduledClip[];
   totalDuration: number;
 } {
   const clips: ScheduledClip[] = [];
+  const factorFor = (block: SectionBlock) => targetBpm && block.bpm
+    ? Math.max(0.5, Math.min(2, block.bpm / targetBpm)) : 1;
   for (const deck of decks) {
     const blocks = deck.blocks;
     if (!blocks.length) continue;
+    const durations = blocks.map((entry) => entry.block.duration * factorFor(entry.block));
     const overlaps = blocks.slice(1).map((entry, i) => Math.min(
       joinSecondsFor(entry.join),
-      blocks[i].block.duration * 0.4,
-      entry.block.duration * 0.4,
+      durations[i] * 0.4,
+      durations[i + 1] * 0.4,
     ));
     let cursor = Math.max(0, deck.startAt);
     blocks.forEach((entry, i) => {
+      const duration = durations[i];
       const fadeIn = i === 0
-        ? Math.min(joinSecondsFor(entry.join), entry.block.duration * 0.4)
+        ? Math.min(joinSecondsFor(entry.join), duration * 0.4)
         : overlaps[i - 1];
       const fadeOut = i < blocks.length - 1 ? overlaps[i] : 0;
       const startAt = cursor;
-      const endAt = startAt + entry.block.duration;
+      const endAt = startAt + duration;
       clips.push({
         entry,
         deckId: deck.id,
         startAt,
         endAt,
+        duration,
+        stretchFactor: factorFor(entry.block),
         fadeIn,
         fadeOut,
-        curveSeconds: Math.min(2.5, entry.block.duration * 0.4),
+        curveSeconds: Math.min(2.5, duration * 0.4),
       });
       cursor = endAt - fadeOut;
     });
@@ -226,20 +235,21 @@ export function inspectArrangementHints(
   decks: MashupDeck[],
   keysById: Map<string, MusicalKey>,
   bpmsById: Map<string, number>,
+  targetBpm: number | null = null,
 ): ArrangementHint[] {
   const hints: ArrangementHint[] = [];
   const check = (kind: ArrangementHint['kind'], label: string, a: SectionBlock, b: SectionBlock) => {
     const keyA = keysById.get(a.trackId);
     const keyB = keysById.get(b.trackId);
     const compatible = keyA && keyB ? areKeysCompatible(keyA, keyB) : true;
-    const bpmA = bpmsById.get(a.trackId) || a.bpm;
-    const bpmB = bpmsById.get(b.trackId) || b.bpm;
+    const bpmA = targetBpm || bpmsById.get(a.trackId) || a.bpm;
+    const bpmB = targetBpm || bpmsById.get(b.trackId) || b.bpm;
     const delta = bpmA && bpmB ? Math.abs(bpmA - bpmB) / Math.max(bpmA, bpmB) * 100 : 0;
     if (!compatible) {
       hints.push({ kind, label, note: `Key jump ${a.keyCamelot} → ${b.keyCamelot} — try a Camelot-compatible block` });
     }
     if (delta > 8) {
-      hints.push({ kind, label, note: `Tempo jump ${Math.round(bpmA)} → ${Math.round(bpmB)} BPM (${delta.toFixed(0)}%) — original speeds, no time-stretch` });
+      hints.push({ kind, label, note: `Tempo jump ${Math.round(bpmA)} → ${Math.round(bpmB)} BPM (${delta.toFixed(0)}%) — enable beatmapping to match tempos` });
     }
   };
 
@@ -249,7 +259,7 @@ export function inspectArrangementHints(
     }
   }
 
-  const { clips } = layoutDecks(decks);
+  const { clips } = layoutDecks(decks, targetBpm);
   const seen = new Set<string>();
   for (let i = 0; i < clips.length; i++) {
     for (let j = i + 1; j < clips.length; j++) {
