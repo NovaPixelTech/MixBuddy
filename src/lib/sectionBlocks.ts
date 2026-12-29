@@ -19,14 +19,15 @@ export type SectionBlock = {
 };
 
 export const JOIN_OPTIONS = [
-  { id: 'cut', label: 'Hard cut', seconds: 0, desc: 'Exact whole sections, no overlap' },
-  { id: 'short', label: 'Short blend', seconds: 0.25, desc: '0.25 s equal-power crossfade' },
-  { id: 'smooth', label: 'Smooth blend', seconds: 0.6, desc: '0.6 s equal-power crossfade' },
+  { id: 'cut', label: 'Hard cut', seconds: 0, desc: 'Instant back-to-back, no gap or overlap' },
+  { id: 'short', label: 'Short blend', seconds: 0.25, desc: '0.25 s entry fade-in, no overlap' },
+  { id: 'smooth', label: 'Smooth blend', seconds: 0.6, desc: '0.6 s entry fade-in, no overlap' },
 ] as const;
 
 export type JoinId = (typeof JOIN_OPTIONS)[number]['id'];
 
 export const VOLUME_CURVES = [
+  { id: 'auto', label: 'Auto mix', desc: 'Balances simultaneous blocks to 100% combined' },
   { id: 'flat', label: 'Flat', desc: 'Steady level' },
   { id: 'fade-in', label: 'Fade in', desc: 'Rises into the block' },
   { id: 'fade-out', label: 'Fade out', desc: 'Eases out of the block' },
@@ -67,15 +68,14 @@ export function sampleEnvelope(envelope: number[] | undefined, ratio: number): n
   return envelope[low] * (1 - frac) + envelope[high] * frac;
 }
 
-/** A block instance placed on one deck, with its own join, volume curve and
- *  optional explicit timeline start (set by dragging on the timeline). */
+/** A block instance placed on one deck, with its own join and volume curve.
+ *  Blocks on a deck always run back-to-back from `deck.startAt` (gapless). */
 export type DeckBlock = {
   instanceId: string;
   block: SectionBlock;
   join: JoinId;
   envelope: number[]; // 0..1 gain at evenly spaced points through the block
-  curve: VolumeCurve;
-  startAt?: number; // explicit timeline start when arranged by drag
+  curve: VolumeCurve; // 'auto' auto-balances with simultaneous blocks
 };
 
 /** One independent deck/lane of whole-section blocks, running in parallel. */
@@ -113,8 +113,8 @@ export function makeDeck(id: string, name: string): MashupDeck {
   return { id, name, startAt: 0, blocks: [] };
 }
 
-export function makeDeckBlock(block: SectionBlock, join: JoinId = 'short'): DeckBlock {
-  return { instanceId: uid(), block, join, envelope: makeEnvelope('flat'), curve: 'flat' };
+export function makeDeckBlock(block: SectionBlock, join: JoinId = 'cut'): DeckBlock {
+  return { instanceId: uid(), block, join, envelope: makeEnvelope('auto'), curve: 'auto' };
 }
 
 const MIN_SECTION_SECONDS = 2;
@@ -151,60 +151,120 @@ export function buildSectionBlocks(tracks: Track[]): SectionBlock[] {
   return blocks;
 }
 
-/** Lays out every deck on a shared timeline. Blocks are beatmapped to
- *  `targetBpm` (pitch-preserving) when supplied; a block's `join` sets its
- *  overlap with the previous block on the same deck (or its entry fade-in if
- *  it is the first block on that deck). A block with an explicit `startAt`
- *  (placed by dragging) overrides the sequential cursor. */
+/** Finds the insertion position on `deckId` that magnets a drop at `rawStart`
+ *  to the nearest block boundary (before the first block or right after a
+ *  block ends), keeping the deck's sequence gapless. */
+export function magneticSlot(
+  decks: MashupDeck[],
+  deckId: string,
+  rawStart: number,
+  targetBpm: number | null = null,
+): { index: number; startAt: number } {
+  const deck = decks.find((item) => item.id === deckId);
+  if (!deck) return { index: 0, startAt: Math.max(0, rawStart) };
+  const factorFor = (block: SectionBlock) => targetBpm && block.bpm
+    ? Math.max(0.5, Math.min(2, block.bpm / targetBpm)) : 1;
+  let cursor = Math.max(0, deck.startAt);
+  const slotStarts: number[] = [cursor];
+  for (const entry of deck.blocks) {
+    cursor += entry.block.duration * factorFor(entry.block);
+    slotStarts.push(cursor);
+  }
+  let bestIndex = 0;
+  let bestDist = Infinity;
+  slotStarts.forEach((start, index) => {
+    const dist = Math.abs(start - rawStart);
+    if (dist < bestDist - 1e-9) {
+      bestDist = dist;
+      bestIndex = index;
+    }
+  });
+  return { index: bestIndex, startAt: slotStarts[bestIndex] };
+}
+
+/** Magnetic drop: moves (or, when `copy` is true, copies) a block onto the
+ *  target deck at its magneted slot so the block starts exactly when the
+ *  preceding block on that deck ends — no gaps, no overlaps. */
+export function arrangeDraggedBlock(
+  decks: MashupDeck[],
+  instanceId: string,
+  rawStart: number,
+  toDeckId: string | undefined,
+  targetBpm: number | null = null,
+  copy = false,
+  copyInstanceId?: string,
+): { decks: MashupDeck[]; startAt: number; deckId: string } {
+  const sourceDeck = decks.find((deck) => deck.blocks.some((item) => item.instanceId === instanceId));
+  const entry = sourceDeck?.blocks.find((item) => item.instanceId === instanceId);
+  if (!sourceDeck || !entry) {
+    return { decks, startAt: 0, deckId: toDeckId ?? sourceDeck?.id ?? '' };
+  }
+  const destinationId = toDeckId ?? sourceDeck.id;
+  const tempId = copyInstanceId ?? uid();
+  // Remove the previous temporary copy (if any); remove original only for moves.
+  const base = decks.map((deck) => ({
+    ...deck,
+    blocks: deck.blocks.filter((item) => {
+      if (item.instanceId === copyInstanceId && copyInstanceId) return false;
+      if (!copy && item.instanceId === instanceId) return false;
+      return true;
+    }),
+  }));
+  const slot = magneticSlot(base, destinationId, rawStart, targetBpm);
+  const placed: DeckBlock = copy
+    ? { ...entry, instanceId: tempId, envelope: [...entry.envelope] }
+    : entry;
+  const next = base.map((deck) => (deck.id === destinationId
+    ? { ...deck, blocks: [...deck.blocks.slice(0, slot.index), placed, ...deck.blocks.slice(slot.index)] }
+    : deck));
+  return { decks: next, startAt: slot.startAt, deckId: destinationId };
+}
+
+/** Lays out every deck on a shared timeline with no gaps or overlaps within a
+ *  deck: each block starts exactly when the previous block on that deck ends
+ *  (blocks are beatmapped to `targetBpm` when supplied). Join options shape the
+ *  entry fade without overlapping the previous block. Auto-mix curves level
+ *  simultaneous blocks so their combined volume is 100%. */
 export function layoutDecks(decks: MashupDeck[], targetBpm: number | null = null): {
   clips: ScheduledClip[];
   totalDuration: number;
 } {
-  const clips: ScheduledClip[] = [];
+  const rawClips: ScheduledClip[] = [];
   const factorFor = (block: SectionBlock) => targetBpm && block.bpm
     ? Math.max(0.5, Math.min(2, block.bpm / targetBpm)) : 1;
   for (const deck of decks) {
-    const blocks = deck.blocks;
-    if (!blocks.length) continue;
-    const durations = blocks.map((entry) => entry.block.duration * factorFor(entry.block));
-    const desiredOverlaps = blocks.slice(1).map((entry, i) => Math.min(
-      joinSecondsFor(entry.join),
-      durations[i] * 0.4,
-      durations[i + 1] * 0.4,
-    ));
-    const placed: Array<{ startAt: number; endAt: number }> = [];
     let cursor = Math.max(0, deck.startAt);
-    blocks.forEach((entry, i) => {
-      const startAt = entry.startAt !== undefined ? Math.max(0, entry.startAt) : cursor;
-      const endAt = startAt + durations[i];
-      placed.push({ startAt, endAt });
-      cursor = endAt - (desiredOverlaps[i] ?? 0);
-    });
-    const actualOverlaps = placed.slice(0, -1).map((current, i) => {
-      const next = placed[i + 1];
-      return Math.min(
-        desiredOverlaps[i] ?? 0,
-        Math.max(0, Math.min(current.endAt, next.endAt) - Math.max(current.startAt, next.startAt)),
-      );
-    });
-    blocks.forEach((entry, i) => {
-      const duration = durations[i];
-      const { startAt, endAt } = placed[i];
-      clips.push({
+    for (const entry of deck.blocks) {
+      const duration = entry.block.duration * factorFor(entry.block);
+      const startAt = cursor;
+      const endAt = startAt + duration;
+      rawClips.push({
         entry,
         deckId: deck.id,
         startAt,
         endAt,
         duration,
         stretchFactor: factorFor(entry.block),
-        fadeIn: i === 0
-          ? Math.min(joinSecondsFor(entry.join), duration * 0.4)
-          : actualOverlaps[i - 1],
-        fadeOut: actualOverlaps[i] ?? 0,
+        fadeIn: Math.min(joinSecondsFor(entry.join), duration * 0.35),
+        fadeOut: 0,
       });
-    });
+      cursor = endAt;
+    }
   }
-  const totalDuration = clips.reduce((max, clip) => Math.max(max, clip.endAt), 0);
+  const clips = rawClips.map((clip) => {
+    if (clip.entry.curve !== 'auto') return clip;
+    const envelope = Array.from({ length: ENVELOPE_POINTS }, (_, i) => {
+      const ratio = i / (ENVELOPE_POINTS - 1);
+      const t = clip.startAt + 0.001 + ratio * Math.max(0, clip.duration - 0.002);
+      let active = 0;
+      for (const other of rawClips) {
+        if (other.startAt <= t && t < other.endAt) active++;
+      }
+      return Math.round((1 / Math.max(1, active)) * 1000) / 1000;
+    });
+    return { ...clip, entry: { ...clip.entry, envelope } };
+  });
+  const totalDuration = rawClips.reduce((max, clip) => Math.max(max, clip.endAt), 0);
   return { clips, totalDuration };
 }
 

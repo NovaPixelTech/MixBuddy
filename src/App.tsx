@@ -23,6 +23,7 @@ import {
   JOIN_OPTIONS,
   MAX_DECKS,
   VOLUME_CURVES,
+  arrangeDraggedBlock,
   buildSectionBlocks,
   inspectArrangementHints,
   layoutDecks,
@@ -170,7 +171,8 @@ function App() {
     makeDeck('deck-b', 'Deck B'),
   ]);
   const [activeDeckId, setActiveDeckId] = useState('deck-a');
-  const [defaultJoin, setDefaultJoin] = useState<JoinId>('short');
+  const [defaultJoin, setDefaultJoin] = useState<JoinId>('cut');
+  const [metronomeEnabled, setMetronomeEnabled] = useState(false);
   const [beatmapEnabled, setBeatmapEnabled] = useState(true);
   const [useAutoTargetBpm, setUseAutoTargetBpm] = useState(true);
   const [customTargetBpm, setCustomTargetBpm] = useState(124);
@@ -210,12 +212,17 @@ function App() {
   const auditionTokenRef = useRef(0);
   const timelineDragRef = useRef<{
     instanceId: string;
+    copyInstanceId: string;
     initialStart: number;
     startX: number;
+    startY: number;
     laneWidth: number;
     totalDuration: number;
-    lastStart: number;
+    baseDecks: MashupDeck[];
+    lastSignature: string;
+    lastRawStart: number;
     lastDeckId: string | undefined;
+    lastCopy: boolean;
     moved: boolean;
     lastAppliedAt: number;
   } | null>(null);
@@ -289,6 +296,7 @@ function App() {
   const targetBpm = beatmapEnabled
     ? (useAutoTargetBpm ? autoTargetBpm : customTargetBpm)
     : null;
+  const metronomeBpm = targetBpm ?? autoTargetBpm;
   const arrangement = useMemo(() => layoutDecks(validDecks, targetBpm), [validDecks, targetBpm]);
   const arrangementHints = useMemo(() => inspectArrangementHints(
     validDecks,
@@ -446,6 +454,10 @@ function App() {
     }
     return blockPlayerRef.current;
   }, []);
+
+  useEffect(() => {
+    blockPlayerRef.current?.setMetronome(metronomeEnabled, metronomeBpm);
+  }, [metronomeEnabled, metronomeBpm]);
 
   const clearGeneratedVersions = useCallback(() => {
     generationTokenRef.current++;
@@ -734,7 +746,7 @@ function App() {
   const handleUpdateDeckBlock = (
     deckId: string,
     instanceId: string,
-    patch: Partial<Pick<DeckBlock, 'join' | 'envelope' | 'curve' | 'startAt'>>,
+    patch: Partial<Pick<DeckBlock, 'join' | 'envelope' | 'curve'>>,
   ) => {
     const next = decksRef.current.map((deck) => (
       deck.id === deckId
@@ -748,29 +760,6 @@ function App() {
     ));
     const envelopeOnly = Object.keys(patch).every((key) => key === 'envelope' || key === 'curve');
     applyDecks(next, envelopeOnly ? 'envelope' : 'timing');
-  };
-
-  /** Drag-and-drop placement: sets a block's exact timeline start, optionally
-   *  moving it to another deck lane, without stopping live playback. */
-  const handlePlaceBlock = (instanceId: string, startAt: number, toDeckId?: string) => {
-    const sourceDeck = decksRef.current.find((deck) => deck.blocks.some((item) => item.instanceId === instanceId));
-    const entry = sourceDeck?.blocks.find((item) => item.instanceId === instanceId);
-    if (!sourceDeck || !entry) return;
-    const offset = Math.max(0, Math.min(900, Math.round(startAt * 20) / 20));
-    const placed: DeckBlock = { ...entry, startAt: offset };
-    const destinationId = toDeckId ?? sourceDeck.id;
-    applyDecks(decksRef.current.map((deck) => {
-      if (deck.id === sourceDeck.id && deck.id === destinationId) {
-        return { ...deck, blocks: deck.blocks.map((item) => item.instanceId === instanceId ? placed : item) };
-      }
-      if (deck.id === sourceDeck.id) {
-        return { ...deck, blocks: deck.blocks.filter((item) => item.instanceId !== instanceId) };
-      }
-      if (deck.id === destinationId) {
-        return { ...deck, blocks: [...deck.blocks, placed] };
-      }
-      return deck;
-    }));
   };
 
   const handleMoveDeckBlock = (deckId: string, index: number, direction: -1 | 1) => {
@@ -808,20 +797,10 @@ function App() {
       : 0;
     const deck = decks.find((item) => item.id === deckId);
     if (!deck) return;
-    const deckStarts = layoutDecks([deck], targetBpm).clips.map((clip) => clip.startAt);
-    const currentStart = deckStarts.length ? Math.min(...deckStarts) : deck.startAt;
-    const delta = Math.round((targetOffset - currentStart) * 20) / 20;
+    const delta = Math.round((targetOffset - Math.max(0, deck.startAt)) * 20) / 20;
     applyDecks(decks.map((item) => (
       item.id === deckId
-        ? {
-          ...item,
-          startAt: Math.max(0, item.startAt + delta),
-          blocks: item.blocks.map((entry) => (
-            entry.startAt !== undefined
-              ? { ...entry, startAt: Math.max(0, entry.startAt + delta) }
-              : entry
-          )),
-        }
+        ? { ...item, startAt: Math.max(0, item.startAt + delta) }
         : item
     )));
   };
@@ -889,6 +868,7 @@ function App() {
     const resumeAt = blockPlayhead >= arrangement.totalDuration - 0.05 ? 0 : blockPlayhead;
     try {
       const prepared = await ensurePreparedSections(arrangementBlocks);
+      player.setMetronome(metronomeEnabled, metronomeBpm);
       const started = player.play(validDecks, prepared, resumeAt, targetBpm);
       if (started) {
         setIsBlockPlaying(true);
@@ -937,14 +917,20 @@ function App() {
     event.stopPropagation();
     const lane = event.currentTarget.closest('.block-timeline-lane');
     const laneWidth = lane?.getBoundingClientRect().width ?? 1;
+    const snapshot = decksRef.current;
     timelineDragRef.current = {
       instanceId: clip.entry.instanceId,
+      copyInstanceId: uid(),
       initialStart: clip.startAt,
       startX: event.clientX,
+      startY: event.clientY,
       laneWidth: Math.max(1, laneWidth),
       totalDuration: arrangement.totalDuration,
-      lastStart: clip.startAt,
+      baseDecks: snapshot,
+      lastSignature: snapshot.map((d) => `${d.id}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|'),
+      lastRawStart: clip.startAt,
       lastDeckId: clip.deckId,
+      lastCopy: Boolean(event.ctrlKey || event.metaKey),
       moved: false,
       lastAppliedAt: 0,
     };
@@ -957,18 +943,38 @@ function App() {
     if (!drag) return;
     event.stopPropagation();
     const dx = event.clientX - drag.startX;
-    if (!drag.moved && Math.abs(dx) < 4) return;
+    const dy = event.clientY - drag.startY;
+    const isCopy = Boolean(event.ctrlKey || event.metaKey);
+    if (!drag.moved && Math.hypot(dx, dy) < 5 && isCopy === drag.lastCopy) return;
+    const wasMoved = drag.moved;
     drag.moved = true;
+    drag.lastCopy = isCopy;
     const now = performance.now();
-    if (now - drag.lastAppliedAt < 120) return;
+    if (wasMoved && now - drag.lastAppliedAt < 120) return;
     drag.lastAppliedAt = now;
-    const start = Math.max(0, drag.initialStart + dx / drag.laneWidth * drag.totalDuration);
-    const targetDeck = laneDeckIdAtY(event.clientY) ?? undefined;
-    if (Math.abs(start - drag.lastStart) < 0.02 && targetDeck === drag.lastDeckId) return;
-    drag.lastStart = start;
-    drag.lastDeckId = targetDeck;
-    handlePlaceBlock(drag.instanceId, start, targetDeck);
-    setDragReadout(`${formatTime(start)} · ${validDecks.find((deck) => deck.id === targetDeck)?.name ?? ''}`.trim());
+
+    const rawStart = Math.max(0, drag.initialStart + dx / drag.laneWidth * drag.totalDuration);
+    const fallbackDeck = drag.baseDecks.find((d) => d.blocks.some((b) => b.instanceId === drag.instanceId))?.id;
+    const targetDeck = laneDeckIdAtY(event.clientY) ?? drag.lastDeckId ?? fallbackDeck;
+    const candidate = arrangeDraggedBlock(
+      drag.baseDecks,
+      drag.instanceId,
+      rawStart,
+      targetDeck,
+      targetBpm,
+      isCopy,
+      drag.copyInstanceId,
+    );
+    const signature = candidate.decks
+      .map((d) => `${d.id}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|');
+    if (signature !== drag.lastSignature) {
+      drag.lastSignature = signature;
+      applyDecks(candidate.decks);
+    }
+    drag.lastRawStart = rawStart;
+    drag.lastDeckId = candidate.deckId;
+    const deckName = decksRef.current.find((d) => d.id === candidate.deckId)?.name ?? '';
+    setDragReadout(`${isCopy ? 'Copy' : 'Move'} · ${formatTime(candidate.startAt)} · ${deckName}`.trim());
   };
 
   const handleTimelinePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -984,11 +990,31 @@ function App() {
     if (!drag.moved) return;
     suppressTimelineClickRef.current = true;
     window.setTimeout(() => { suppressTimelineClickRef.current = false; }, 60);
-    const start = Math.max(0, drag.initialStart + (event.clientX - drag.startX) / drag.laneWidth * drag.totalDuration);
-    const targetDeck = laneDeckIdAtY(event.clientY) ?? undefined;
-    if (Math.abs(start - drag.lastStart) >= 0.02 || targetDeck !== drag.lastDeckId) {
-      handlePlaceBlock(drag.instanceId, start, targetDeck);
-    }
+
+    const dx = event.clientX - drag.startX;
+    const rawStart = Math.max(0, drag.initialStart + dx / drag.laneWidth * drag.totalDuration);
+    const isCopy = Boolean(event.ctrlKey || event.metaKey);
+    const targetDeck = laneDeckIdAtY(event.clientY) ?? drag.lastDeckId;
+    const candidate = arrangeDraggedBlock(
+      drag.baseDecks,
+      drag.instanceId,
+      rawStart,
+      targetDeck,
+      targetBpm,
+      isCopy,
+      drag.copyInstanceId,
+    );
+    const signature = candidate.decks
+      .map((d) => `${d.id}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|');
+    if (signature !== drag.lastSignature) applyDecks(candidate.decks);
+  };
+
+  const handleTimelinePointerCancel = () => {
+    const drag = timelineDragRef.current;
+    if (!drag) return;
+    timelineDragRef.current = null;
+    setDragReadout(null);
+    if (drag.moved) applyDecks(drag.baseDecks);
   };
 
   const handleExportBlocks = async () => {
@@ -1990,7 +2016,7 @@ function App() {
                           </button>
                         ))}
                       </div>
-                      <span className="block-crossfade-help">Each block can override this join below.</span>
+                      <span className="block-crossfade-help">Entry fade only — blocks on a deck always run gapless with no overlap.</span>
                     </div>
 
                     <div className="block-beatmap-row">
@@ -2051,6 +2077,15 @@ function App() {
                           </span>
                         </>
                       )}
+                      <label className="beatmap-toggle metronome-toggle" title="Tick-tock metronome during live playback only — never included in MP3 export">
+                        <input
+                          type="checkbox"
+                          checked={metronomeEnabled}
+                          onChange={(event) => setMetronomeEnabled(event.target.checked)}
+                        />
+                        Metronome (tick-tock{metronomeEnabled ? ` · ${Math.round(metronomeBpm)} BPM` : ''})
+                        <small className="metronome-note">live only · not in export</small>
+                      </label>
                     </div>
 
                     {isPreparingBeatmap && (
@@ -2065,7 +2100,7 @@ function App() {
                         role="presentation"
                         onPointerMove={handleTimelinePointerMove}
                         onPointerUp={handleTimelinePointerUp}
-                        onPointerCancel={handleTimelinePointerUp}
+                        onPointerCancel={handleTimelinePointerCancel}
                         onClick={(event) => {
                           if (suppressTimelineClickRef.current) {
                             suppressTimelineClickRef.current = false;
@@ -2077,11 +2112,11 @@ function App() {
                         }}
                       >
                         <div className="block-timeline-head">
-                          <span>Drag any block to move its start in real time · drag vertically to switch decks</span>
+                          <span>Drag to magnet blocks back-to-back · Ctrl + drag to copy · click to seek</span>
                           {dragReadout && <strong className="timeline-drag-readout">{dragReadout}</strong>}
                         </div>
                         <div className="block-timeline-lanes">
-                          {validDecks.filter((deck) => deck.blocks.length > 0).map((deck, laneIndex) => {
+                          {validDecks.map((deck, laneIndex) => {
                             const clips = arrangement.clips.filter((clip) => clip.deckId === deck.id);
                             return (
                               <div className="block-timeline-lane" data-deck-id={deck.id} key={deck.id}>
@@ -2099,7 +2134,7 @@ function App() {
                                       className="block-timeline-seg"
                                       onPointerDown={(event) => handleTimelinePointerDown(event, clip)}
                                       style={{ left: `${left}%`, width: `${width}%`, background: clip.entry.block.color, opacity: 0.35 + avgLevel * 0.65 }}
-                                      title={`${deck.name} · ${clip.entry.block.label} · ${clip.entry.block.trackName} · starts ${formatTime(clip.startAt)} · drag to rearrange`}
+                                      title={`${deck.name} · ${clip.entry.block.label} · ${clip.entry.block.trackName} · starts ${formatTime(clip.startAt)} · drag to magnet back-to-back · Ctrl+drag to copy`}
                                     >
                                       {width > 7 && <span>{clip.entry.block.label}</span>}
                                     </div>
@@ -2158,7 +2193,7 @@ function App() {
 
                             <div className="deck-offset-row">
                               <span className="deck-offset-readout">Deck start {formatTime(deck.startAt)}</span>
-                              <span>Drag blocks on the timeline to place them live · 0 s plays together</span>
+                              <span>Drag blocks on the timeline to magnet them back-to-back · 0 s plays together</span>
                             </div>
 
                             {deck.blocks.length === 0 ? (
@@ -2182,22 +2217,6 @@ function App() {
                                         <small>
                                           Source {formatTime(entry.block.start)}–{formatTime(entry.block.end)} · {formatTime(entry.block.duration)}
                                           {clip ? ` · plays ${formatTime(clip.startAt)}–${formatTime(clip.endAt)}` : ''}
-                                          {entry.startAt !== undefined && (
-                                            <button
-                                              type="button"
-                                              className="inline-reset"
-                                              onClick={(event) => {
-                                                event.stopPropagation();
-                                                const { startAt: _ignored, ...rest } = entry;
-                                                applyDecks(decksRef.current.map((item) => item.id === deck.id
-                                                  ? { ...item, blocks: item.blocks.map((block) => block.instanceId === entry.instanceId ? rest : block) }
-                                                  : item));
-                                              }}
-                                              title="Return this block to sequential placement"
-                                            >
-                                              reset start
-                                            </button>
-                                          )}
                                         </small>
                                         <div className="deck-block-controls" onClick={(event) => event.stopPropagation()}>
                                           {validDecks.length > 1 && (
@@ -2213,7 +2232,7 @@ function App() {
                                               </select>
                                             </label>
                                           )}
-                                          <label className="deck-control" title="Join into this block from the previous block on this deck">
+                                          <label className="deck-control" title="Entry fade at the start of this block (never overlaps the previous block)">
                                             Join
                                             <select
                                               value={entry.join}
@@ -2224,7 +2243,7 @@ function App() {
                                               ))}
                                             </select>
                                           </label>
-                                          <div className="curve-presets" title="Volume curve presets (live)">
+                                          <div className="curve-presets" title="Volume curve presets (live). Auto mix levels simultaneous blocks to 100% combined; draw the curve to override manually.">
                                             {VOLUME_CURVES.filter((option) => option.id !== 'custom').map((option) => (
                                               <button
                                                 key={option.id}
@@ -2242,7 +2261,7 @@ function App() {
                                         </div>
                                         <div className="deck-block-curve" onClick={(event) => event.stopPropagation()}>
                                           <VolumeCurveEditor
-                                            envelope={entry.envelope}
+                                            envelope={clip?.entry.envelope ?? entry.envelope}
                                             color={entry.block.color}
                                             label={`${entry.block.label} of ${entry.block.trackName}`}
                                             playheadRatio={clip && blockPlayhead >= clip.startAt && blockPlayhead <= clip.endAt

@@ -28,6 +28,14 @@ export class SectionBlockPlayer {
   private startCtxTime = 0;
   private startTimeline = 0;
   private volume = 0.95;
+  private metronomeEnabled = false;
+  private metronomeBpm = 120;
+  private metronomeTimer: number | null = null;
+  private nextBeatIndex = 0;
+  private metronomeBus: GainNode | null = null;
+  private tickAccentBuffer: AudioBuffer | null = null;
+  private tickBuffer: AudioBuffer | null = null;
+  private metronomeSources = new Set<{ source: AudioBufferSourceNode; gain: GainNode }>();
 
   private readonly onEnded?: () => void;
 
@@ -125,6 +133,7 @@ export class SectionBlockPlayer {
       this.playing = false;
       this.startTimeline = this.totalDuration;
       this.nodes = [];
+      this.stopMetronomeTicks();
       this.onEnded?.();
     }, remainingMs);
   }
@@ -149,7 +158,136 @@ export class SectionBlockPlayer {
     const playFrom = Math.max(0, Math.min(fromTimeline, Math.max(0, this.totalDuration - 0.02)));
     this.scheduleLayout(ctx, layout, preparedById, playFrom, ctx.currentTime + 0.025);
     this.playing = true;
+    this.restartMetronomePhase(playFrom);
     return true;
+  }
+
+  /** Enables/disables the live tick-tock metronome. It is only connected to
+   *  the real-time output — never scheduled into MP3 export. */
+  setMetronome(enabled: boolean, bpm?: number): void {
+    if (bpm !== undefined && Number.isFinite(bpm) && bpm > 20) {
+      const nextBpm = Math.max(30, Math.min(240, bpm));
+      if (Math.abs(nextBpm - this.metronomeBpm) > 1e-6) {
+        this.metronomeBpm = nextBpm;
+        this.restartMetronomePhase(this.currentTime);
+      }
+    }
+    if (enabled === this.metronomeEnabled) return;
+    this.metronomeEnabled = enabled;
+    if (enabled) {
+      const ctx = this.ensureContext();
+      this.ensureMetronomeGraph(ctx);
+      this.restartMetronomePhase(this.currentTime);
+      if (this.metronomeTimer === null) {
+        this.metronomeTimer = window.setInterval(() => this.scheduleMetronomeTicks(), 25);
+      }
+      this.scheduleMetronomeTicks();
+    } else {
+      this.stopMetronomeTimer();
+      this.stopMetronomeTicks();
+    }
+  }
+
+  private ensureMetronomeGraph(ctx: AudioContext): void {
+    if (this.metronomeBus) return;
+    const bus = ctx.createGain();
+    bus.gain.value = 0.55;
+    bus.connect(ctx.destination);
+    const makeClick = (freq: number) => {
+      const length = Math.max(64, Math.floor(ctx.sampleRate * 0.05));
+      const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < length; i++) {
+        const t = i / ctx.sampleRate;
+        const attack = Math.min(1, i / (ctx.sampleRate * 0.001));
+        data[i] = Math.sin(2 * Math.PI * freq * t) * Math.exp(-t / 0.007) * attack;
+      }
+      return buffer;
+    };
+    this.tickAccentBuffer = makeClick(1800);
+    this.tickBuffer = makeClick(1100);
+    this.metronomeBus = bus;
+  }
+
+  private restartMetronomePhase(timelinePos: number): void {
+    if (!this.metronomeEnabled) return;
+    this.stopMetronomeTicks();
+    const beatSec = 60 / this.metronomeBpm;
+    this.nextBeatIndex = Math.max(0, Math.ceil(timelinePos / beatSec - 1e-6));
+    this.scheduleMetronomeTicks();
+  }
+
+  private scheduleMetronomeTicks(): void {
+    if (!this.metronomeEnabled || !this.playing || !this.ctx || !this.metronomeBus) return;
+    const beatSec = 60 / this.metronomeBpm;
+    const timeline = this.currentTime;
+    if (timeline >= this.totalDuration) return;
+    const earliest = Math.max(0, Math.ceil((timeline - 0.004) / beatSec - 1e-9));
+    if (this.nextBeatIndex < earliest) this.nextBeatIndex = earliest;
+    const horizon = timeline + 0.12;
+    let scheduled = 0;
+    while (scheduled < 16) {
+      const beatTime = this.nextBeatIndex * beatSec;
+      if (beatTime > horizon) break;
+      const when = this.startCtxTime + (beatTime - this.startTimeline);
+      const safeWhen = Math.max(when, this.ctx.currentTime + 0.003);
+      if (beatTime < this.totalDuration - 0.01) {
+        this.playMetronomeClick(safeWhen, this.nextBeatIndex % 4 === 0);
+      }
+      this.nextBeatIndex++;
+      scheduled++;
+    }
+  }
+
+  private playMetronomeClick(when: number, accent: boolean): void {
+    if (!this.ctx || !this.metronomeBus) return;
+    const buffer = accent ? this.tickAccentBuffer : this.tickBuffer;
+    if (!buffer) return;
+    const source = this.ctx.createBufferSource();
+    source.buffer = buffer;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(accent ? 0.9 : 0.6, when);
+    source.connect(gain);
+    gain.connect(this.metronomeBus);
+    const node = { source, gain };
+    this.metronomeSources.add(node);
+    source.onended = () => {
+      this.metronomeSources.delete(node);
+      source.disconnect();
+      gain.disconnect();
+    };
+    source.start(when);
+  }
+
+  private stopMetronomeTimer(): void {
+    if (this.metronomeTimer !== null) {
+      window.clearInterval(this.metronomeTimer);
+      this.metronomeTimer = null;
+    }
+  }
+
+  private stopMetronomeTicks(): void {
+    if (!this.metronomeSources.size) return;
+    const now = this.ctx?.currentTime ?? 0;
+    for (const node of this.metronomeSources) {
+      node.source.onended = () => {
+        node.source.disconnect();
+        node.gain.disconnect();
+      };
+      try {
+        node.gain.gain.cancelScheduledValues(now);
+        node.gain.gain.setValueAtTime(0.0001, now);
+      } catch {
+        /* already ended */
+      }
+      try {
+        node.source.stop(now + 0.008);
+      } catch {
+        node.source.disconnect();
+        node.gain.disconnect();
+      }
+    }
+    this.metronomeSources.clear();
   }
 
   /** Reshapes volume envelopes on active clips without restarting playback. */
@@ -196,12 +334,14 @@ export class SectionBlockPlayer {
     const playFrom = Math.max(0, Math.min(from, Math.max(0, this.totalDuration - 0.02)));
     this.scheduleLayout(this.ctx, layout, preparedById, playFrom, this.ctx.currentTime + 0.01, 0.012);
     this.playing = true;
+    this.restartMetronomePhase(playFrom);
   }
 
   /** Pauses and returns the current arrangement position. */
   pause(): number {
     const position = this.currentTime;
     this.stopSources();
+    this.stopMetronomeTicks();
     this.playing = false;
     this.startTimeline = position;
     return position;
@@ -209,6 +349,7 @@ export class SectionBlockPlayer {
 
   stop(): void {
     this.stopSources();
+    this.stopMetronomeTicks();
     this.playing = false;
     this.startTimeline = 0;
   }
@@ -291,6 +432,11 @@ export class SectionBlockPlayer {
   dispose(): void {
     this.stop();
     this.stopPreview();
+    this.metronomeEnabled = false;
+    this.stopMetronomeTimer();
+    this.stopMetronomeTicks();
+    this.metronomeBus?.disconnect();
+    this.metronomeBus = null;
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

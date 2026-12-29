@@ -1154,17 +1154,12 @@
   font-size: 0.66rem;
   font-variant-numeric: tabular-nums;
 }
-.inline-reset {
-  margin-left: 6px;
-  padding: 1px 5px;
-  border: 1px solid var(--surface-border-2);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--accent);
-  font-size: 0.62rem;
-  cursor: pointer;
+.metronome-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.metronome-note {
+  font-size: 0.6rem;
+  font-weight: 400;
+  color: var(--text-dim);
 }
-.inline-reset:hover { background: rgba(163,255,18,0.12); }
 .deck-empty { margin: 6px 0; color: var(--text-dim); font-size: 0.7rem; line-height: 1.5; }
 .sequence-list { display: grid; gap: 8px; }
 .deck-block-row { align-items: flex-start; border-left: 3px solid var(--block-color, var(--accent)); }
