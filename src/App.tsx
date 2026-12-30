@@ -909,6 +909,9 @@ function App() {
     return null;
   };
 
+  const deckDragSignature = (decks: MashupDeck[]) => decks
+    .map((d) => `${d.id}@${d.startAt}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|');
+
   const handleTimelinePointerDown = (
     event: React.PointerEvent<HTMLDivElement>,
     clip: ScheduledClip,
@@ -927,7 +930,7 @@ function App() {
       laneWidth: Math.max(1, laneWidth),
       totalDuration: arrangement.totalDuration,
       baseDecks: snapshot,
-      lastSignature: snapshot.map((d) => `${d.id}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|'),
+      lastSignature: deckDragSignature(snapshot),
       lastRawStart: clip.startAt,
       lastDeckId: clip.deckId,
       lastCopy: Boolean(event.ctrlKey || event.metaKey),
@@ -965,8 +968,7 @@ function App() {
       isCopy,
       drag.copyInstanceId,
     );
-    const signature = candidate.decks
-      .map((d) => `${d.id}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|');
+    const signature = deckDragSignature(candidate.decks);
     if (signature !== drag.lastSignature) {
       drag.lastSignature = signature;
       applyDecks(candidate.decks);
@@ -1004,8 +1006,7 @@ function App() {
       isCopy,
       drag.copyInstanceId,
     );
-    const signature = candidate.decks
-      .map((d) => `${d.id}:${d.blocks.map((b) => b.instanceId).join(',')}`).join('|');
+    const signature = deckDragSignature(candidate.decks);
     if (signature !== drag.lastSignature) applyDecks(candidate.decks);
   };
 
@@ -2112,7 +2113,7 @@ function App() {
                         }}
                       >
                         <div className="block-timeline-head">
-                          <span>Drag to magnet blocks back-to-back · Ctrl + drag to copy · click to seek</span>
+                          <span>Drag to magnet / shift decks · Ctrl + drag to copy · click to seek</span>
                           {dragReadout && <strong className="timeline-drag-readout">{dragReadout}</strong>}
                         </div>
                         <div className="block-timeline-lanes">
@@ -2193,7 +2194,7 @@ function App() {
 
                             <div className="deck-offset-row">
                               <span className="deck-offset-readout">Deck start {formatTime(deck.startAt)}</span>
-                              <span>Drag blocks on the timeline to magnet them back-to-back · 0 s plays together</span>
+                              <span>Drag a block left/right to move this deck&rsquo;s start (snaps to other decks) · 0 s plays together</span>
                             </div>
 
                             {deck.blocks.length === 0 ? (

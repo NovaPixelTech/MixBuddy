@@ -151,9 +151,36 @@ export function buildSectionBlocks(tracks: Track[]): SectionBlock[] {
   return blocks;
 }
 
-/** Finds the insertion position on `deckId` that magnets a drop at `rawStart`
- *  to the nearest block boundary (before the first block or right after a
- *  block ends), keeping the deck's sequence gapless. */
+function snapBoundary(value: number, points: number[], threshold = 0.75): number {
+  let best = value;
+  let bestDist = threshold;
+  for (const point of points) {
+    const dist = Math.abs(point - value);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = point;
+    }
+  }
+  return Math.round(Math.max(0, best) * 1000) / 1000;
+}
+
+function boundaryPoints(decks: MashupDeck[], targetBpm: number | null, excludeDeckId?: string): number[] {
+  const points = new Set<number>([0]);
+  const layout = layoutDecks(decks, targetBpm);
+  for (const clip of layout.clips) {
+    if (excludeDeckId && clip.deckId === excludeDeckId) continue;
+    points.add(Math.round(clip.startAt * 1000) / 1000);
+    points.add(Math.round(clip.endAt * 1000) / 1000);
+  }
+  for (const deck of decks) {
+    if (excludeDeckId && deck.id === excludeDeckId) continue;
+    points.add(Math.round(Math.max(0, deck.startAt) * 1000) / 1000);
+  }
+  return [...points].sort((a, b) => a - b);
+}
+
+/** Finds the insertion position on `deckId` that magnets a drop at `rawStart`.
+ *  Slots are the deck's block boundaries (gapless). */
 export function magneticSlot(
   decks: MashupDeck[],
   deckId: string,
@@ -183,8 +210,10 @@ export function magneticSlot(
 }
 
 /** Magnetic drop: moves (or, when `copy` is true, copies) a block onto the
- *  target deck at its magneted slot so the block starts exactly when the
- *  preceding block on that deck ends — no gaps, no overlaps. */
+ *  target deck at a magneted position. Reordering within a deck snaps to the
+ *  nearest block boundary (gapless). Placing at index 0 can also shift the
+ *  deck's startAt (snapped to other deck boundaries when close) so a deck's
+ *  whole sequence can be moved left/right in time. */
 export function arrangeDraggedBlock(
   decks: MashupDeck[],
   instanceId: string,
@@ -210,14 +239,57 @@ export function arrangeDraggedBlock(
       return true;
     }),
   }));
+
   const slot = magneticSlot(base, destinationId, rawStart, targetBpm);
   const placed: DeckBlock = copy
     ? { ...entry, instanceId: tempId, envelope: [...entry.envelope] }
     : entry;
-  const next = base.map((deck) => (deck.id === destinationId
-    ? { ...deck, blocks: [...deck.blocks.slice(0, slot.index), placed, ...deck.blocks.slice(slot.index)] }
-    : deck));
-  return { decks: next, startAt: slot.startAt, deckId: destinationId };
+
+  const destBase = base.find((d) => d.id === destinationId);
+  const sameDeckMove = !copy && sourceDeck.id === destinationId;
+  const originalIndex = sourceDeck.blocks.findIndex((b) => b.instanceId === instanceId);
+  const preservesOrder = sameDeckMove && slot.index === originalIndex;
+  const destIsEmpty = (destBase?.blocks.length ?? 0) === 0;
+
+  let nextStartAt: number | undefined;
+  const points = boundaryPoints(base, targetBpm, destinationId);
+  // Snap the block the user is holding to nearby other-deck boundaries, then
+  // back out the corresponding deck start so its whole sequence stays gapless.
+  const snappedBlockStart = snapBoundary(rawStart, points, 0.75);
+  const blockStartDelta = snappedBlockStart - rawStart;
+  const currentStart = destBase?.startAt ?? 0;
+  const requestedStart = Math.max(0, rawStart + blockStartDelta);
+  const movedMeaningfully = Math.abs(requestedStart - currentStart) > 0.35
+    || Math.abs(rawStart - currentStart) > 0.35;
+
+  // Shift deck start only when the user's drag moves the deck's sequence start
+  // (an empty destination, or a same-deck drag that keeps its block order).
+  // Cross-deck drops onto a non-empty deck magnet into its sequence instead.
+  if (destIsEmpty && movedMeaningfully) {
+    nextStartAt = requestedStart;
+  } else if (sameDeckMove && preservesOrder && movedMeaningfully) {
+    const factorFor = (block: SectionBlock) => targetBpm && block.bpm
+      ? Math.max(0.5, Math.min(2, block.bpm / targetBpm)) : 1;
+    let prefix = 0;
+    for (let i = 0; i < slot.index; i++) {
+      prefix += destBase!.blocks[i].block.duration * factorFor(destBase!.blocks[i].block);
+    }
+    nextStartAt = Math.max(0, Math.round((requestedStart - prefix) * 1000) / 1000);
+  }
+
+  const next = base.map((deck) => {
+    if (deck.id !== destinationId) return deck;
+    return {
+      ...deck,
+      startAt: nextStartAt !== undefined ? nextStartAt : deck.startAt,
+      blocks: [...deck.blocks.slice(0, slot.index), placed, ...deck.blocks.slice(slot.index)],
+    };
+  });
+  const finalDeck = next.find((d) => d.id === destinationId);
+  const actualStart = finalDeck
+    ? layoutDecks([finalDeck], targetBpm).clips.find((c) => c.entry.instanceId === placed.instanceId)?.startAt ?? slot.startAt
+    : slot.startAt;
+  return { decks: next, startAt: actualStart, deckId: destinationId };
 }
 
 /** Lays out every deck on a shared timeline with no gaps or overlaps within a
